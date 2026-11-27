@@ -130,6 +130,7 @@ import sys
 import threading
 import time
 
+from hivemind import exploit
 from hivemind import gate2 as two_score
 from hivemind import wave2
 from hivemind.cli import selfplay, train
@@ -610,7 +611,9 @@ class Loop:
         self.opponent_dir = self.runs / "league_opponents"
 
     def option(self, name):
-        return getattr(self.args, name, WAVE2_DEFAULTS[name] if name in WAVE2_DEFAULTS else V7_DEFAULTS[name])
+        defaults = (WAVE2_DEFAULTS if name in WAVE2_DEFAULTS else V7_DEFAULTS if name in V7_DEFAULTS
+                    else exploit.DEFAULTS)  # spec v8 (--exploit*): hivemind.exploit's defaults
+        return getattr(self.args, name, defaults[name])
 
     def log(self, message):
         line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}"
@@ -674,6 +677,11 @@ class Loop:
         selfplay.refresh_copy(self.generator, self.generator_sp1)
         if sha256(self.generator_sp1) != generator:
             raise StageFailed(f"the generator changed during it{self.n}")
+        # --search-balance or --league: the plan's segment (None for validation and without a plan).
+        planned = self.planned_segments()
+        spec = None if planned is None else planned.get(name)
+        if spec is not None and spec.get("external"):
+            return self.external_segment(name, games, seed, data, records, spec, generator)
         log = self.it / "search" / "logs" / f"{name}.log"
         progress = records / "checkpoint" / "progress"
         resuming = self.checkpoint_selfplay and progress.is_file()
@@ -683,9 +691,6 @@ class Loop:
         else:
             self.aside(data, records, log)
         log.parent.mkdir(parents=True, exist_ok=True)
-        # --search-balance or --league: the plan's segment (None for validation and without a plan).
-        planned = self.planned_segments()
-        spec = None if planned is None else planned.get(name)
         league = planned is not None and self.balance_segments() is None
         cap = [] if spec is None else self.segment_args(spec, records)
         # --think-*: the think policy's engine flags (and the state dump for labels), never for validation.
@@ -776,6 +781,69 @@ class Loop:
         self.mark(name, marker)
         self.archive(self.n)
 
+    def external_segment(self, name, games, seed, data, records, spec, generator):
+        """--exploit fairy: a planned segment with "external" runs its command (talisman cluster/fairy_segment.sh:
+        SEGMENT_DIR DATA_DIR GENERATOR SEED GAMES WAVE2_JSON) instead of the engine. The script resumes by itself,
+        so nothing is set aside; it writes HDST chunks into `data` and, last, `records`/segment.json."""
+        external = spec["external"]
+        wave2_json = self.gate2_root / "wave2.json"
+        self.write_once(wave2_json, self.option("wave2_options").as_dict())
+        script = exploit.fairy_script(self.option("exploit_fairy_script"))
+        if script is None:
+            raise StageFailed(f"{name}: no Fairy segment script "
+                              f"({self.option('exploit_fairy_script') or exploit.FAIRY_SCRIPT})")
+        values = {"{fairy_script}": script, "{segment_dir}": records, "{data_dir}": data,
+                  "{generator}": self.generator_sp1, "{seed}": seed, "{games}": games, "{wave2_json}": wave2_json}
+
+        def substitute(text):
+            for key, value in values.items():
+                text = text.replace(key, str(value))
+            return text
+        command = [substitute(str(a)) for a in external["command"]]
+        env = {**os.environ, **{str(k): str(v) for k, v in (external.get("env") or {}).items()}}
+        log = self.it / "search" / "logs" / f"{name}.log"
+        for directory in (log.parent, data, records):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.log(f"it{self.n} self-play {name}: {games} games, seed {seed}"
+                 + (f" ({self.owner})" if self.option("shared_selfplay") else "")
+                 + f", external {spec['theta']}: {' '.join(command)} "
+                 + " ".join(f"{k}={v}" for k, v in (external.get("env") or {}).items()))
+        started = time.monotonic()
+        with log.open("a") as stream, self.heartbeat():
+            stream.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} rl-loop: {' '.join(command)}\n")
+            stream.flush()
+            try:
+                status = subprocess.run(command, cwd=script.parent.parent, env=env, stdout=stream,
+                                        stderr=subprocess.STDOUT).returncode
+            except OSError as error:
+                raise StageFailed(f"external segment {name} could not start: {error!r}")
+            if status:
+                raise StageFailed(f"external segment {name} failed (exit {status}; see {log})")
+        wall = time.monotonic() - started
+        try:
+            segment = json.loads((records / "segment.json").read_text())
+        except (OSError, ValueError) as error:
+            raise StageFailed(f"{name}: no readable {records / 'segment.json'} ({error})")
+        if not isinstance(segment, dict) or segment.get("games") != games:
+            played = segment.get("games") if isinstance(segment, dict) else None
+            raise StageFailed(f"{name}: expected {games} games in {records / 'segment.json'}, got {played}")
+        positions = train.positions([data])
+        if not positions:
+            raise StageFailed(f"{name}: empty corpus")
+        marker = {"games": games, "seed": seed, "positions": positions, "generator": generator}
+        if not self.option("wave2_options").is_stock:
+            marker["wave2"] = self.option("wave2_options").as_dict()
+        if self.option("label_check"):
+            # label_report parses the engine's game lines, which an external segment does not print.
+            marker["labels"] = {"skipped": "external segment: no engine game lines to check"}
+        marker["league"] = exploit.external_summary(segment)
+        marker["league"]["external"]["rl_loop_wall_s"] = round(wall, 3)
+        self.log(f"it{self.n} {name}: external segment done, {positions} positions, learner "
+                 f"{segment.get('wins')}-{segment.get('draws')}-{segment.get('losses')} "
+                 f"(score {segment.get('score')})")
+        self.mark(name, marker)
+        self.archive(self.n)
+
     def games_played(self):
         return sum(json.loads(marker.read_text())["games"] for marker in (self.it / "stages").glob("seg*.done"))
 
@@ -835,20 +903,7 @@ class Loop:
         args, n = self.args, self.n
         try:
             plan = hook("league").plan(args, self.runs, n, self.generator, self.fixed, args.segment_games)
-            table = {}
-            for name, s in sorted(plan["segments"].items()):
-                if not re.fullmatch(r"seg\d{2}", name):
-                    raise ValueError(f"segment name {name!r}")
-                engine_args = [str(a) for a in s.get("engine_args") or []]
-                opponent = s.get("opponent_model")
-                if any("{opponent_model}" in a for a in engine_args) and not opponent:
-                    raise ValueError(f"{name} plays {{opponent_model}} without an opponent_model")
-                table[name] = {"theta": str(s["theta"]), "seed": int(s["seed"]), "games": int(s["games"]),
-                               "engine_args": engine_args,
-                               "opponent_model": None if opponent is None else str(opponent),
-                               **({"league": s["league"]} if s.get("league") else {})}
-            if not table:
-                raise ValueError("no segments")
+            table = self.frozen_table(plan)
             marker = {"segments": table, "summary": plan.get("summary")}
             self.log(f"it{n} league plan: {plan.get('summary') or ''}; " + ", ".join(
                 f"{name} {s['theta']} {s['games']} games" for name, s in table.items()))
@@ -860,6 +915,51 @@ class Loop:
             marker = {"failsafe": f"{type(error).__name__}: {error}", "segments": table}
             self.log(f"it{n} league plan failed ({marker['failsafe']}): failsafe, plain self-play segments without "
                      f"league or pace flags this iteration")
+        self.mark("league_plan", marker)
+
+    @staticmethod
+    def frozen_table(plan):
+        """A plan's segment table as stages/league_plan.done holds it (checked; ValueError otherwise)."""
+        table = {}
+        for name, s in sorted(plan["segments"].items()):
+            if not re.fullmatch(r"seg\d{2}", name):
+                raise ValueError(f"segment name {name!r}")
+            engine_args = [str(a) for a in s.get("engine_args") or []]
+            opponent = s.get("opponent_model")
+            if any("{opponent_model}" in a for a in engine_args) and not opponent:
+                raise ValueError(f"{name} plays {{opponent_model}} without an opponent_model")
+            external = s.get("external")
+            if external is not None:
+                command, env = external.get("command"), external.get("env") or {}
+                if not command or not all(isinstance(a, str) for a in command) or not isinstance(env, dict):
+                    raise ValueError(f"{name}: an external segment needs a command (strings) and an env dict")
+                external = {"command": list(command), "env": {str(k): str(v) for k, v in env.items()}}
+            table[name] = {"theta": str(s["theta"]), "seed": int(s["seed"]), "games": int(s["games"]),
+                           "engine_args": engine_args,
+                           "opponent_model": None if opponent is None else str(opponent),
+                           **({"league": s["league"]} if s.get("league") else {}),
+                           **({"external": external} if external is not None else {})}
+        if not table:
+            raise ValueError("no segments")
+        return table
+
+    def exploit_plan(self):
+        """--exploit: `exploit.plan(...)` frozen in stages/league_plan.done like the league plan (before the
+        generator marker; workers read it whatever their flags). Unlike the league plan there is no failsafe: plain
+        self-play segments would silently train the exploiter on self-play, so a failed plan fails the stage."""
+        if self.done("league_plan"):
+            return
+        args, n = self.args, self.n
+        try:
+            plan = exploit.plan(args, self.runs, n, self.generator, self.fixed, args.segment_games)
+            table = self.frozen_table(plan)
+        except Exception as error:
+            raise StageFailed(f"exploit plan failed ({type(error).__name__}: {error}); no plain self-play instead")
+        marker = {"segments": table, "summary": plan.get("summary"),
+                  "exploit": {"target": self.option("exploit"), "k": self.option("exploit_k"),
+                              "self_share": self.option("exploit_self_share")}}
+        self.log(f"it{n} exploit plan: {plan.get('summary') or ''}; " + ", ".join(
+            f"{name} {s['theta']} {s['games']} games" for name, s in table.items()))
         self.mark("league_plan", marker)
 
     def selfplay_left(self):
@@ -1355,14 +1455,16 @@ class Loop:
         path.with_suffix(".tmp").write_text(json.dumps(value, indent=1, sort_keys=True) + "\n")
         path.with_suffix(".tmp").replace(path)
 
-    def gate2_call(self, script, label, onnx):
+    def gate2_call(self, script, label, onnx, arms=None, extra_env=None):
         """One call of the matches script for one network: it submits what is missing and merges what is finished.
-        A failure is logged; the next poll calls it again."""
+        A failure is logged; the next poll calls it again. --exploit passes the arms this network needs (GATE2_ARMS)
+        and the Fairy arm's settings."""
         settings = self.gate2_settings()
         env = {**os.environ, "GATE2_GAMES": str(settings["games"]), "GATE2_PARTS": str(settings["parts"]),
                "GATE2_BASE_MS": str(settings["base_ms"]), "GATE2_FREE_K": str(settings["free_k"]),
                "GATE2_EQUAL_K": str(settings["equal_k"]), "GATE2_SEED_BASE": str(settings["seed_base"]),
-               "GATE2_OPP_SIT": settings["opp_sit"], "GATE2_ARMS": GATE2_ARMS}
+               "GATE2_OPP_SIT": settings["opp_sit"], "GATE2_ARMS": " ".join(arms) if arms else GATE2_ARMS,
+               **(extra_env or {})}
         try:
             result = subprocess.run(["bash", str(script), str(self.runs.parent), label, str(onnx)],
                                     cwd=script.parent.parent, env=env, capture_output=True, text=True)
@@ -1380,6 +1482,8 @@ class Loop:
         decide (hivemind.gate2.decide; a timeout is never a promotion)."""
         if self.done("gate2"):
             return
+        if self.option("exploit"):
+            return self.exploit_gate()
         self.check_stop()
         stages = self.it / "stages"
         settings = self.gate2_settings()
@@ -1433,6 +1537,117 @@ class Loop:
         self.log(f"it{self.n} gate2: {'promote' if decision['promoted'] else 'no promotion'} ({decision['reason']})")
         self.mark("gate2", marker)
 
+    # --exploit: the floor match and the exploiter gate (talisman spec v8 section 4).
+    def match_floor(self):
+        """--exploit it13: the 100 ms match of the candidate vs the fixed baseline (it13), the floor that keeps the
+        exploiter from collapsing into nonsense. While the generator is the fixed baseline (it1), match_generator
+        already is that match: its result counts for both, as for the fixed-baseline match after promotion."""
+        if self.done("match_floor"):
+            return
+        if not self.fixed.is_file():
+            raise StageFailed(f"no fixed baseline {self.fixed} for the floor match")
+        generator = (self.it / "stages" / "generator").read_text().strip()
+        first = json.loads((self.it / "stages" / "match_generator.done").read_text())
+        if (sha256(self.fixed) == generator and self.fixed_time_model == self.args.time_model
+                and "sprt" not in first):
+            self.log(f"it{self.n}: the generator is {self.fixed.name}; its match is the floor match")
+            self.mark("match_floor", {**first, "same_as": "generator"})
+            return
+        self.match("floor", self.fixed, self.fixed_time_model)
+
+    def exploit_arms(self):
+        """{role: [arms]}: the arms each network plays in the exploiter gate (spec v8 4)."""
+        target = exploit.TARGET_ARM[self.option("exploit")]
+        floor = [exploit.FLOOR_ARM] if self.option("exploit") == "fairy" else []
+        return {"candidate": [target, *floor], "incumbent": [target]}
+
+    def exploit_gate_env(self):
+        if self.option("exploit") != "fairy":
+            return {}
+        return {"GATE2_FAIRY_K": str(self.option("exploit_k")),
+                "GATE2_FAIRY_THREADS": str(self.option("exploit_fairy_threads")),
+                "GATE2_FAIRY_WORKERS": str(self.option("exploit_fairy_workers"))}
+
+    def exploit_gate(self):
+        """Stage gate2 with --exploit: poll the matches script for the arms each network needs (<net>/<arm>/done)
+        until all are done or --gate2-timeout-h has passed since stages/gate2.started, then decide by
+        hivemind.exploit.decide (target arm paired vs the incumbent, the floor, the least gain)."""
+        self.check_stop()
+        stages = self.it / "stages"
+        target = self.option("exploit")
+        arms = self.exploit_arms()
+        union = list(dict.fromkeys(arms["candidate"] + arms["incumbent"]))
+        settings = {**self.gate2_settings(), "arms": union}
+        self.write_once(self.gate2_root / "wave2.json", self.option("wave2_options").as_dict())
+        self.write_once(self.gate2_root / "settings.json", settings)
+        script = gate2_script(self.option("gate2_script"))
+        if script is None:
+            raise StageFailed(f"no gate2 matches script ({self.option('gate2_script') or 'cluster/gate2_match.sh'})")
+        if not (stages / "gate2.started").is_file():
+            (stages / "gate2.started").write_text(f"{time.time()}\n")
+        started = float((stages / "gate2.started").read_text())
+        timeout = 3600 * self.option("gate2_timeout_h")
+        candidate = self.it / "models" / "C.onnx"
+        generator = (stages / "generator").read_text().strip()
+        incumbent = next((path for path in (self.generator, self.generator_sp1)
+                          if path.is_file() and sha256(path) == generator), None)
+        nets = {"candidate": (f"it{self.n}-candidate", candidate, sha256(candidate)),
+                "incumbent": (f"it{self.n}-incumbent", incumbent, generator)}
+        dirs = {role: self.gate2_root / "nets" / sha[:16] for role, (_, _, sha) in nets.items()}
+        extra = self.exploit_gate_env()
+
+        def missing(role):
+            return [arm for arm in arms[role] if not (dirs[role] / arm / "done").is_file()]
+        self.log(f"it{self.n} gate2 (exploit {target}): candidate {dirs['candidate'].name} "
+                 f"{' '.join(arms['candidate'])}, incumbent {dirs['incumbent'].name} {' '.join(arms['incumbent'])}, "
+                 f"{json.dumps(settings, sort_keys=True)}{' ' + json.dumps(extra, sort_keys=True) if extra else ''}, "
+                 f"timeout {self.option('gate2_timeout_h'):g} h")
+        timed_out = False
+        while True:
+            for role, (label, onnx, _) in nets.items():
+                if not missing(role):
+                    continue
+                if onnx is None:
+                    self.log(f"it{self.n} gate2: no file of the incumbent {generator[:16]} to submit")
+                    continue
+                self.gate2_call(script, label, onnx, arms[role], extra)
+            if not any(missing(role) for role in nets):
+                break
+            if time.time() - started >= timeout:
+                timed_out = True
+                break
+            self.check_stop()
+            time.sleep(self.option("gate2_poll_s"))
+        if target == "it13":
+            result = json.loads((stages / "match_floor.done").read_text())
+            floor = {"kind": "match_100ms", "score": result.get("score"),
+                     **({"same_as": result["same_as"]} if result.get("same_as") else {})}
+        else:
+            floor = {"kind": "arm:equal"}
+        decision = exploit.decide(dirs["candidate"], dirs["incumbent"], exploit.TARGET_ARM[target], floor,
+                                  self.option("gate2_drop_margin"), self.option("gate2_min_pairs"),
+                                  self.option("exploit_min_gain"), self.option("exploit_floor"))
+        if timed_out:
+            decision["promoted"] = False
+            decision["reason"] = (f"incomplete: not done after {self.option('gate2_timeout_h'):g} h ("
+                                  + "; ".join(f"{role} {' '.join(missing(role))}" for role in nets if missing(role))
+                                  + f"); {decision['reason']}")
+        marker = {key: decision[key] for key in ("candidate", "incumbent", "arms", "promoted", "reason")}
+        marker["settings"] = {**settings, "drop_margin": self.option("gate2_drop_margin"),
+                              "min_pairs": self.option("gate2_min_pairs"),
+                              "timeout_h": self.option("gate2_timeout_h"),
+                              "exploit": target, "exploit_k": self.option("exploit_k"),
+                              "exploit_floor": self.option("exploit_floor"),
+                              "exploit_min_gain": self.option("exploit_min_gain"),
+                              "arms_by_role": arms, **({"env": extra} if extra else {})}
+        marker["hours"] = round((time.time() - started) / 3600, 3)
+        marker["exploit"] = decision["exploit"]
+        x = decision["exploit"]
+        self.log(f"it{self.n} gate2: {'promote' if decision['promoted'] else 'no promotion'} ({decision['reason']}); "
+                 f"vs {x['target_name']} {x['target']['candidate']['score']} {x['target']['candidate']['score_ci']}, "
+                 f"floor {x['floor']['kind']} {x['floor']['score']}, beats target {x['beats_target']}")
+        self.mark("gate2", marker)
+
     def promote(self):
         if self.done("promote"):
             return
@@ -1460,7 +1675,9 @@ class Loop:
         self.mark("promote", {"promoted": promoted, "score": score,
                               **({"sprt": decision} if "sprt" in result else {}),
                               **({"gate2": {"promoted": gate["promoted"], "arms": gate["arms"],
-                                            "reason": gate["reason"]}} if gate is not None else {})})
+                                            "reason": gate["reason"]}} if gate is not None else {}),
+                              **({"exploit": exploit.promote_summary(gate)}
+                                 if gate is not None and "exploit" in gate else {})})
 
     def upload(self):
         """Not fatal: the next iteration's upload retries whatever is missing."""
@@ -1773,6 +1990,8 @@ class Loop:
                 self.balance_plan()  # first: workers join once the generator marker exists
             if self.option("league_on"):
                 self.league_plan()  # likewise
+            if self.option("exploit"):
+                self.attempt(self.exploit_plan)  # likewise; a failed plan is fatal, never plain self-play
             if self.option("shared_selfplay") and not self.done("selfplay_mode"):
                 # Also before the generator marker: a worker that sees the iteration sees how it plays.
                 self.mark("selfplay_mode", {"shared": True, "segment_games": self.args.segment_games})
@@ -1784,6 +2003,9 @@ class Loop:
         if self.option("league_on") and not self.done("league_plan"):
             self.mark("league_plan", {"skipped": "the iteration started without --league/--pace"})
             self.log(f"it{n}: started without --league/--pace: it plays as it began, without league segments")
+        if self.option("exploit") and not self.done("league_plan"):
+            self.mark("league_plan", {"skipped": "the iteration started without --exploit"})
+            self.log(f"it{n}: started without --exploit: it plays as it began, without exploit segments")
         if self.option("shared_selfplay") and not self.done("selfplay_mode"):
             began = self.legacy_segment_games()
             self.mark("selfplay_mode", {"shared": False, "segment_games": began,
@@ -1840,6 +2062,8 @@ class Loop:
             self.mark("iteration", {"gate": False})
             return
         self.attempt(self.match, "generator", self.generator)
+        if self.option("exploit") == "it13":
+            self.attempt(self.match_floor)
         if self.option("gate2"):
             self.attempt(self.gate2)
         self.promote()
@@ -1889,7 +2113,10 @@ class Loop:
                     f"{self.option('gate2_base_ms')} ms (k {self.option('gate2_equal_k')}/"
                     f"{self.option('gate2_free_k')}, "
                     f"{gate2_script(self.option('gate2_script'))}, files in {self.gate2_root})"
-                    if self.option("gate2") else ""))
+                    if self.option("gate2") else "")
+                 + (f", exploiter of {self.option('exploit')} at k {self.option('exploit_k')} (floor "
+                    f"{self.option('exploit_floor'):g}, self share {self.option('exploit_self_share'):g})"
+                    if self.option("exploit") else ""))
         n = first
         while last is None or n <= last:
             self.iteration(n)
@@ -2130,6 +2357,7 @@ def main():
             before = {action.dest for action in parser._actions}
             module.add_arguments(parser)
             module_dests[name] = [action.dest for action in parser._actions if action.dest not in before]
+    exploit.add_arguments(parser)  # spec v8: --exploit* (hivemind.exploit, standard library)
     args = parser.parse_args()
     try:
         args.wave2_options = wave2.from_args(args)
@@ -2138,6 +2366,7 @@ def main():
     for module in modules.values():
         if module is not None:
             module.validate(args, parser)
+    exploit.validate(args, parser)
     args.league_on = modules["league"] is not None and bool(modules["league"].active(args))
     args.think_on = modules["think"] is not None and any(
         getattr(args, dest) != parser.get_default(dest) for dest in module_dests.get("think", ()))
