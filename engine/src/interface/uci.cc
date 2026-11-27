@@ -21,6 +21,7 @@
 #include "common/globals.h"
 #include "search/mate_probe.h"
 #include "search/single_board.h"
+#include "tools/root_record.h"
 
 using namespace std;
 
@@ -305,11 +306,24 @@ void UCI::go(std::istringstream& is) {
         agent->reset_search_state();
     }
     
+    // Spec v8: a recording search's record is built right after it, before
+    // the permanent brain moves the tree on.
+    uint64_t recordSerial = 0;
+    if (recordSearches) {
+        std::lock_guard<std::mutex> lock(recordMutex);
+        recordSerial = ++recordGoSerial;
+        pendingRecord.reset();
+        pendingError.clear();
+    }
+
     // Launch the search thread
-    mainSearchThread = new std::thread([this, enginePtrs, opts, keepsTeamTree]() {
+    mainSearchThread = new std::thread([this, enginePtrs, opts, keepsTeamTree, recordSerial]() {
         try {
             const JointActionCandidate played = agent->run_search(
                 board, enginePtrs, teamSide, teamHasTimeAdvantage, opts);
+            if (recordSerial) {
+                build_pending_record(recordSerial, played, opts.clock);
+            }
             if (!opts.isPonder && !keepsTeamTree) {
                 // Nothing else runs between moves. Keep thinking from the
                 // position our own move creates, so whichever reply the four
@@ -323,10 +337,21 @@ void UCI::go(std::istringstream& is) {
             std::cerr << "Search failed: " << error.what() << std::endl;
             std::cout << "info string search failed: " << error.what() << std::endl;
             std::cout << "bestmove (none)" << std::endl;
+            if (recordSerial) {
+                fail_pending_record(recordSerial, "search failed");
+            }
         } catch (...) {
             std::cerr << "Search failed with an unknown exception" << std::endl;
             std::cout << "info string search failed: unknown exception" << std::endl;
             std::cout << "bestmove (none)" << std::endl;
+            if (recordSerial) {
+                fail_pending_record(recordSerial, "search failed");
+            }
+        }
+        if (recordSerial) {
+            // A search stopped before it returned (or a permanent brain that
+            // failed after the record) leaves nothing waiting.
+            fail_pending_record(recordSerial, "search ended without a record");
         }
         ongoingSearch.store(false, std::memory_order_release);
     });
@@ -489,6 +514,11 @@ void UCI::setoption(std::istringstream& is) {
         if (value == "true" || value == "false") {
             ponderEnabled = (value == "true");
             std::cout << "info string Ponder set to " << value << std::endl;
+        }
+    } else if (name == "RecordSearches") {
+        if (value == "true" || value == "false") {
+            recordSearches = value == "true";
+            std::cout << "info string RecordSearches set to " << value << std::endl;
         }
     } else if (name == "BackgroundSearch") {
         if (value == "true" || value == "false") {
@@ -950,6 +980,8 @@ void UCI::send_uci_response() {
     cout << "option name ReportIntervalMs type spin default " << reportIntervalMs
          << " min 0 max 60000" << endl;
     cout << "option name BackgroundSearch type check default true" << endl;
+    // Spec v8 6.1: record searched roots as HDST (record keep/drop/game/save).
+    cout << "option name RecordSearches type check default false" << endl;
     cout << "option name OpeningNoise type check default false" << endl;
     cout << "option name OpeningNoisePlies type spin default 16 min 0 max 200" << endl;
     cout << "option name OpeningNoiseAlphaPermille type spin default 100 min 1 max 10000" << endl;
@@ -1086,6 +1118,161 @@ void UCI::mate_oracle(std::istringstream& is) {
               << " nodes=" << result.nodes << " ms=" << elapsed
               << " pv " << result.pv << std::endl;
     std::cout << "oracleok" << std::endl;
+}
+
+void UCI::build_pending_record(uint64_t serial, const JointActionCandidate& played,
+                               const std::optional<TimeState>& clock) {
+    std::optional<distill::Record> built;
+    std::string error;
+    try {
+        if (agent->search_status() != GameStatus::ONGOING) {
+            error = "the root is a finished game";
+        } else {
+            const std::vector<RootEdgeStats> edges = agent->root_edge_stats();
+            if (edges.empty()) {
+                error = "the search has no root edges";
+            } else {
+                const std::vector<RootEdgeStats> kept = root_record::record_edges(
+                    edges, agent->root_type(), played, agent->certified_choice(),
+                    agent->hybrid_report().trigger.mask != 0);
+                const TimeState rootClock = clock ? *clock : TimeState::legacy(teamSide, teamHasTimeAdvantage);
+                built = root_record::search_record(board, teamSide, rootClock, kept, agent->root_q(), 0);
+            }
+        }
+    } catch (const std::exception& failure) {
+        error = failure.what();
+    }
+    std::lock_guard<std::mutex> lock(recordMutex);
+    if (serial == recordGoSerial && recordReadySerial != serial) {
+        pendingRecord = std::move(built);
+        pendingError = error;
+        recordReadySerial = serial;
+    }
+    recordReady.notify_all();
+}
+
+void UCI::fail_pending_record(uint64_t serial, const std::string& why) {
+    std::lock_guard<std::mutex> lock(recordMutex);
+    if (serial == recordGoSerial && recordReadySerial != serial) {
+        pendingRecord.reset();
+        pendingError = why;
+        recordReadySerial = serial;
+    }
+    recordReady.notify_all();
+}
+
+void UCI::record(std::istringstream& is) {
+    std::string sub;
+    is >> sub;
+    const auto fail = [](const std::string& why) {
+        std::cout << "info string record error " << why << std::endl;
+    };
+    if (sub == "clear") {
+        std::lock_guard<std::mutex> lock(recordMutex);
+        pendingRecord.reset();
+        pendingError.clear();
+        recordReadySerial = recordGoSerial;
+        gameRecords.clear();
+        finishedRecords.clear();
+        std::cout << "info string record cleared" << std::endl;
+        return;
+    }
+    if (!recordSearches && (sub == "keep" || sub == "drop")) {
+        fail("RecordSearches is off");
+        return;
+    }
+    if (sub == "keep" || sub == "drop") {
+        int64_t decision = -1;
+        if (sub == "keep" && !(is >> decision)) {
+            decision = -1;
+        }
+        std::unique_lock<std::mutex> lock(recordMutex);
+        if (recordGoSerial == 0) {
+            fail("no recorded search");
+            return;
+        }
+        // The record is built just after the search returns, so it can still
+        // be on its way when the front end answers its bestmove.
+        if (!recordReady.wait_for(lock, std::chrono::seconds(60),
+                                  [this] { return recordReadySerial == recordGoSerial; })) {
+            fail("the search's record did not arrive");
+            return;
+        }
+        if (!pendingRecord) {
+            const std::string why = pendingError.empty() ? "no pending search" : pendingError;
+            pendingError = "no pending search";
+            if (sub == "keep") {
+                fail(why);
+            }
+            return;
+        }
+        if (sub == "keep") {
+            KeptRecord kept{std::move(*pendingRecord), decision};
+            gameRecords.push_back(std::move(kept));
+        }
+        pendingRecord.reset();
+        pendingError = "no pending search";
+        return;
+    }
+    if (sub == "game") {
+        int outcome = 9;
+        std::string end;
+        if (!(is >> outcome) || outcome < -1 || outcome > 1 || !(is >> end)
+            || (end != "normal" && end != "resigned" && end != "discard")) {
+            fail("usage: record game <-1|0|1> <normal|resigned|discard> [decisions]");
+            return;
+        }
+        int64_t decisions = -1;
+        if (!(is >> decisions)) {
+            decisions = -1;
+        }
+        std::lock_guard<std::mutex> lock(recordMutex);
+        const size_t count = gameRecords.size();
+        if (end != "discard") {
+            // Moves-left as self-play's league games: every decision of the
+            // game from this one on (both teams) when the front end numbers
+            // them, else this team's kept decisions from this one on.
+            const bool numbered = decisions >= 0
+                && std::all_of(gameRecords.begin(), gameRecords.end(), [decisions](const KeptRecord& kept) {
+                       return kept.decision >= 0 && kept.decision < decisions;
+                   });
+            for (size_t index = 0; index < count; ++index) {
+                KeptRecord& kept = gameRecords[index];
+                const size_t remaining = numbered ? static_cast<size_t>(decisions - kept.decision)
+                                                  : count - index;
+                kept.record.ply = static_cast<uint16_t>(std::clamp<int64_t>(
+                    kept.decision >= 0 ? kept.decision : static_cast<int64_t>(index), 0, 65535));
+                root_record::finish_record(kept.record, outcome, true, end == "resigned", remaining);
+                finishedRecords.push_back(std::move(kept.record));
+            }
+        }
+        gameRecords.clear();
+        std::cout << "info string record game " << (end == "discard" ? 0 : count) << ' ' << end << std::endl;
+        return;
+    }
+    if (sub == "save") {
+        std::string path;
+        std::getline(is >> std::ws, path);
+        if (path.empty()) {
+            fail("usage: record save <path>");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(recordMutex);
+        if (finishedRecords.empty()) {
+            fail("nothing to save");
+            return;
+        }
+        try {
+            distill::write_chunk(path, finishedRecords);
+        } catch (const std::exception& failure) {
+            fail(std::string("save failed: ") + failure.what());
+            return;
+        }
+        std::cout << "info string record saved " << finishedRecords.size() << ' ' << path << std::endl;
+        finishedRecords.clear();
+        return;
+    }
+    fail("unknown subcommand '" + sub + "' (keep, drop, game, save, clear)");
 }
 
 void UCI::policy() {
@@ -1228,6 +1415,7 @@ void UCI::loop() {
             else if (token == "stop")       stop();
             else if (token == "policy")     policy();
             else if (token == "mateoracle") mate_oracle(is);
+            else if (token == "record")     record(is);
         } catch (const std::exception& error) {
             stop();
             cerr << "UCI command '" << token << "' failed: " << error.what() << endl;

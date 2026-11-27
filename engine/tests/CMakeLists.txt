@@ -40,6 +40,7 @@ add_executable(
   test_hybrid.cc
   test_search_balance.cc
   test_league_pace.cc
+  test_uci_record.cc
 )
 # Spec v7 WP4's engine test, once it exists.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test_think_policy.cc)

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <sstream>
 #include <thread>
@@ -14,10 +17,12 @@
 #include "search/searchthread.h"
 #include "search/agent.h"
 #include "nn/engine.h"
+#include "tools/distill_data.h"
 
 class UCI {
 private:
     friend class UCIOpeningNoiseTestPeer;
+    friend class UCIRecordPeer;
     friend class UCIContinuityPeer;
     friend class UCIContinuityFix3Peer;
     friend class UCIDiagFixesPeer;
@@ -119,6 +124,29 @@ private:
     int openingNoiseEpsilonPermille = 600;
     std::mt19937_64 openingNoiseGenerator;
 
+    // Spec v8 6.1, RecordSearches (off by default): after each bughouse `go`
+    // the root's HDST record, built as self-play builds a searched decision's
+    // (tools/root_record), is held as pending until `record keep` or `record
+    // drop`; `record game` finishes the kept ones, `record save` writes them.
+    bool recordSearches = false;
+    struct KeptRecord {
+        distill::Record record;
+        int64_t decision = -1;  // the game's decision index the front end gave, or -1
+    };
+    std::mutex recordMutex;
+    std::condition_variable recordReady;
+    uint64_t recordGoSerial = 0;     // recording searches started
+    uint64_t recordReadySerial = 0;  // the last one whose record (or error) is in
+    std::optional<distill::Record> pendingRecord;
+    std::string pendingError;
+    std::vector<KeptRecord> gameRecords;
+    std::vector<distill::Record> finishedRecords;
+    /** Builds the pending record of search `serial` from the agent's root (search thread). */
+    void build_pending_record(uint64_t serial, const JointActionCandidate& played,
+                              const std::optional<TimeState>& clock);
+    /** Marks search `serial` done without a record (it failed). */
+    void fail_pending_record(uint64_t serial, const std::string& why);
+
     std::atomic<bool> singleStop{false};
     std::atomic<bool> singlePonder{false};
 
@@ -158,5 +186,11 @@ public:
      * and then "oracleok".
      */
     void mate_oracle(std::istringstream& is);
+    /**
+     * Spec v8 6.1: "record keep [decision]", "record drop", "record game
+     * <outcome -1|0|1> <normal|resigned|discard> [decisions]", "record save
+     * <path>", "record clear". Errors print "info string record error <why>".
+     */
+    void record(std::istringstream& is);
     void loop();
 };

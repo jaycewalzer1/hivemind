@@ -115,6 +115,7 @@ set(LIB_SOURCES
     src/tools/reanalyse.cc
     src/tools/teacher_data.cc
     src/tools/distill_data.cc
+    src/tools/root_record.cc
     src/tools/search_diag.cc
     src/tools/tournament.cc
 )

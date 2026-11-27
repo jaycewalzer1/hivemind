@@ -36,6 +36,7 @@
 #include "environment/planes.h"
 #include "common/utils.h"
 #include "tools/distill_data.h"
+#include "tools/root_record.h"
 #include "tools/selfplay_policy.h"
 #include "tools/seat_clock_game.h"
 // Spec v7 6.3 (WP4): the think_gain head's budget scale. Without the header
@@ -456,13 +457,8 @@ bool action_leads_to_terminal(
         || future.is_draw();
 }
 
-int policy_index(Board& board, int boardNumber, Stockfish::Move move) {
-    const int idx = get_fast_policy_index(move, board.side_to_move(boardNumber));
-    if (idx < 0) {
-        throw std::runtime_error("Move is absent from policy map: " + board.uci_move(boardNumber, move));
-    }
-    return idx;
-}
+// Spec v8: moved to tools/root_record (shared with the UCI RecordSearches option).
+using root_record::policy_index;
 
 std::vector<SparsePolicyEntry> marginal_policy(
     Board& board,
@@ -493,47 +489,7 @@ std::vector<SparsePolicyEntry> marginal_policy(
     return policy;
 }
 
-/// A board's search policy over all of its legal moves and the pass (zero for
-/// the ones the search did not visit), for distillation. Empty when the board
-/// is not on turn.
-std::vector<distill::PolicyEntry> distill_search_policy(
-    Board& board,
-    int boardNumber,
-    bool onTurn,
-    const std::vector<RootEdgeStats>& edges) {
-    std::vector<distill::PolicyEntry> entries;
-    if (!onTurn) {
-        return entries;
-    }
-    std::map<Stockfish::Move, uint64_t> visitsByMove;
-    uint64_t totalVisits = 0;
-    for (const RootEdgeStats& edge : edges) {
-        if (edge.visits <= 0) {
-            continue;
-        }
-        const Stockfish::Move move = boardNumber == BOARD_A ? edge.action.moveA : edge.action.moveB;
-        visitsByMove[move] += static_cast<uint64_t>(edge.visits);
-        totalVisits += static_cast<uint64_t>(edge.visits);
-    }
-    if (totalVisits == 0) {
-        throw std::runtime_error("Search returned no visited root edges");
-    }
-    const std::vector<Stockfish::Move> actions = distill::policy_actions(board, boardNumber);
-    entries.reserve(actions.size());
-    uint64_t covered = 0;
-    for (const Stockfish::Move move : actions) {
-        const auto found = visitsByMove.find(move);
-        const uint64_t visits = found == visitsByMove.end() ? 0 : found->second;
-        covered += visits;
-        entries.push_back({static_cast<uint16_t>(policy_index(board, boardNumber, move)),
-                           distill::half_bits(__float2half_rn(
-                               static_cast<float>(visits) / static_cast<float>(totalVisits)))});
-    }
-    if (covered != totalVisits) {
-        throw std::runtime_error("Search visited a move outside the legal policy moves");
-    }
-    return entries;
-}
+using root_record::distill_search_policy;
 
 uint16_t joint_policy_index(Board& board, int boardNumber,
                             Stockfish::Move move) {
@@ -1628,15 +1584,8 @@ SeatClockGameResult play_seat_clock_game(
                 sample.jointPolicy = joint_policy(board, edges);
             }
             if (writeDistill) {
-                distill::Record record;
-                board_to_planes(board, distillPlanes.data(), team, clock);
-                distill::pack_planes(distillPlanes.data(), record);
-                record.value = rootQ;
-                record.ply = sample.macroPly;
-                record.policy[0] = distill_search_policy(
-                    board, BOARD_A, board.side_to_move(BOARD_A) == team, edges);
-                record.policy[1] = distill_search_policy(
-                    board, BOARD_B, board.side_to_move(BOARD_B) == ~team, edges);
+                distill::Record record = root_record::search_record(
+                    board, team, clock, edges, rootQ, sample.macroPly);
                 if (cap.masked) {
                     // Fast record: value, WDL and moves-left targets only.
                     record.policy[0].clear();
@@ -2092,16 +2041,8 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
             const bool resigned = game.termination == "resignation";
             for (size_t index = 0; index < game.distillRecords.size(); ++index) {
                 distill::Record& record = game.distillRecords[index];
-                record.outcome = game.samples[index].outcome;
-                if (finished) {
-                    record.wdl = {0.0f, 0.0f, 0.0f};
-                    record.wdl[static_cast<size_t>(game.samples[index].outcome + 1)] = 1.0f;
-                    const size_t remaining = std::min<size_t>(decisions_left(game.samples, index), 100);
-                    record.movesLeft = resigned
-                        ? distill::MOVES_LEFT_UNKNOWN
-                        : distill::half_bits(
-                            __float2half_rn(static_cast<float>(remaining) / 100.0f));
-                }
+                root_record::finish_record(record, game.samples[index].outcome, finished, resigned,
+                                           decisions_left(game.samples, index));
                 if (checkpointing) {
                     // A game stays in one chunk, so a checkpoint never splits it.
                     unchunked.push_back(record);
@@ -2472,15 +2413,8 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                 if (distillWriter) {
                     // WDL stays zero: search has a value but no WDL distribution,
                     // so these records carry no WDL or moves-left target.
-                    distill::Record record;
-                    board_to_planes(board, distillPlanes.data(), team, time);
-                    distill::pack_planes(distillPlanes.data(), record);
-                    record.value = rootQ;
-                    record.ply = sample.macroPly;
-                    record.policy[0] = distill_search_policy(
-                        board, BOARD_A, board.side_to_move(BOARD_A) == team, edges);
-                    record.policy[1] = distill_search_policy(
-                        board, BOARD_B, board.side_to_move(BOARD_B) == ~team, edges);
+                    distill::Record record = root_record::search_record(
+                        board, team, time, edges, rootQ, sample.macroPly);
                     if (cap.masked) {
                         record.policy[0].clear();
                         record.policy[1].clear();
