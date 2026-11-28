@@ -1626,7 +1626,8 @@ class Loop:
             floor = {"kind": "arm:equal"}
         decision = exploit.decide(dirs["candidate"], dirs["incumbent"], exploit.TARGET_ARM[target], floor,
                                   self.option("gate2_drop_margin"), self.option("gate2_min_pairs"),
-                                  self.option("exploit_min_gain"), self.option("exploit_floor"))
+                                  self.option("exploit_min_gain"), self.option("exploit_floor"),
+                                  self.option("exploit_promote_z"))
         if timed_out:
             decision["promoted"] = False
             decision["reason"] = (f"incomplete: not done after {self.option('gate2_timeout_h'):g} h ("
@@ -1639,6 +1640,7 @@ class Loop:
                               "exploit": target, "exploit_k": self.option("exploit_k"),
                               "exploit_floor": self.option("exploit_floor"),
                               "exploit_min_gain": self.option("exploit_min_gain"),
+                              "exploit_promote_z": self.option("exploit_promote_z"),
                               "arms_by_role": arms, **({"env": extra} if extra else {})}
         marker["hours"] = round((time.time() - started) / 3600, 3)
         marker["exploit"] = decision["exploit"]
