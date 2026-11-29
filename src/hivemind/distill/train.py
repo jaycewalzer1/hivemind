@@ -382,6 +382,9 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None, human=False):
         if heads.pass_ref_narrow:
             from hivemind.wide import narrow_inputs
             planes = narrow_inputs(planes)
+        # The reference in eval mode (the network the engine plays), the model as it trains: on the strength1
+        # smoke data this holds the eval-mode split on the trained positions (audit 2026-11-29, section 15.6);
+        # a train-mode reference, or the model's eval-mode logits, held it less.
         with torch.no_grad():
             ref_a, ref_b = heads.pass_ref(planes)[1]
         per_row["pass_anchor"] = pass_anchor_loss((policy_a, policy_b), (ref_a, ref_b), batch["policy"])
