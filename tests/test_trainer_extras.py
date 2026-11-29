@@ -24,8 +24,8 @@ from hivemind.cli import rl_loop  # noqa: E402
 from hivemind.distill import opp_reply, train  # noqa: E402
 from hivemind.distill.data import DistillDataset, chunk_paths, head_chunk, read_chunk  # noqa: E402
 
-# The fork before these flags (talisman wave2-hivemind c44bb51).
-BASE = os.environ.get("TRAINER_EXTRAS_PARITY_REF", "c44bb51")
+# The fork just before these flags (talisman wave2-hivemind 1c0cfde, the parent of the commit that added them).
+BASE = os.environ.get("TRAINER_EXTRAS_PARITY_REF", "1c0cfde")
 SEGMENT = FIXTURE / "runs" / "rl-it1" / "search"
 
 
