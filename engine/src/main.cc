@@ -206,6 +206,9 @@ void printUsage(const char* progName) {
     cout << "      opponent team's pace in pace mode; 0 = drawn like the learner's)" << endl;
     cout << "    --think-policy <bool> (scale each search's budget, and in pace mode its cost, by the" << endl;
     cout << "      network's think_gain head; default false)" << endl;
+    cout << "    --wait-head <bool> (add the network's \"wait\" output to each board's pass logit at" << endl;
+    cout << "      every expansion, root and below; a network without it searches as before; default" << endl;
+    cout << "      false; docs/time_strength_runs.md)" << endl;
     cout << "  searchdiag         Root candidates of searches at several node budgets, per FEN" << endl;
     cout << "    --model <onnx> --fens <file> --output <jsonl> --budgets 50,200,800 --positions <n> --every <n>" << endl;
     cout << "  reanalyse [options] Re-search the roots of selfplay --record-state-output as HDST records" << endl;
@@ -214,6 +217,7 @@ void printUsage(const char* progName) {
     cout << "    --select <f> --skip-deep <bool> --parallel-engines <n> and the selfplay wave 2 options" << endl;
     cout << "    --forced-playouts-k <k> --forced-playouts-edges pass-drop|all --policy-target-pruning <bool>" << endl;
     cout << "      (the source run's; not in the state file)" << endl;
+    cout << "    --wait-head <bool> (the source run's; default false)" << endl;
     cout << "  gendistill [options] Generate HDST distillation data from teacher-policy games" << endl;
     cout << "    --model <onnx> --positions <n> --threads <n> --batch-size <n> --output <dir>" << endl;
     cout << "    --seed <n> --max-macro-plies <n> --chunk-positions <n> --random-move-prob <x> --fens <bool>" << endl;
@@ -442,6 +446,7 @@ int main(int argc, char* argv[]) {
                 else if (option == "--opponent-model") opponentPath = value;
                 else if (option == "--opponent-k") config.opponentK = stoi(value);
                 else if (option == "--think-policy") config.thinkPolicy = parse_bool_argument(value);
+                else if (option == "--wait-head") config.waitHead = parse_bool_argument(value);
                 else if (option == "--learner-team") {
                     if (value == "random") config.learnerTeam = -1;
                     else if (value == "white") config.learnerTeam = 0;
@@ -589,6 +594,7 @@ int main(int argc, char* argv[]) {
                 else if (option == "--batch-size") batchSize = stoi(value);
                 else if (parse_wave2_option(option, value, config.wave2)) {}
                 else if (config.forced.parse(option, value)) {}
+                else if (option == "--wait-head") config.waitHead = parse_bool_argument(value);
                 else throw invalid_argument("Unknown reanalyse option: " + option);
             }
             config.wave2.validate();

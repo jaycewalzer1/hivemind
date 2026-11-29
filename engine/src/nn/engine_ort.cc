@@ -195,6 +195,7 @@ struct Engine::OrtState {
     int jointFactorsBIdx = -1;
     int arrivalsIdx = -1;
     int thinkGainIdx = -1;
+    int waitIdx = -1;
 };
 
 const char* Engine::backendName() { return "ONNX Runtime"; }
@@ -339,7 +340,11 @@ bool Engine::loadNetwork(const std::string& onnxFile,
             const std::string norm = lowered(state.outputNameStorage[i]);
             const int idx = static_cast<int>(i);
             // Order matters: "jointfactors_a" also contains "_a".
-            if (norm == "think_gain") {
+            if (norm == "wait") {
+                // Wait head: 2 pass-logit offsets per row (boards A, B).
+                state.waitIdx = idx;
+                m_waitName = state.outputNameStorage[i];
+            } else if (norm == "think_gain") {
                 // Spec v7 think_gain head: 2 logits per row, read on request.
                 state.thinkGainIdx = idx;
                 m_thinkGainName = state.outputNameStorage[i];
@@ -551,6 +556,7 @@ bool Engine::synchronizeInferenceHalf(HalfInferenceOutputs& outputs,
     outputs.jointFactorRank = outputs.jointFactorsA ? m_jointFactorRank : 0;
     outputs.arrivals = at(state.arrivalsIdx);
     outputs.thinkGain = at(state.thinkGainIdx);
+    outputs.wait = at(state.waitIdx);
     return outputs.value && outputs.policyA && outputs.policyB;
 }
 
@@ -562,7 +568,8 @@ bool Engine::runInferenceHalf(const __half* obs, HalfInferenceOutputs& outputs,
 
 bool Engine::runInference(float* obs, float* value, float* piA, float* piB,
                           float* wdl, float* movesLeft, size_t workerIndex,
-                          const float* wideExtras, float* arrivals, float* thinkGain) {
+                          const float* wideExtras, float* arrivals, float* thinkGain,
+                          float* wait) {
     const size_t inputElements =
         static_cast<size_t>(m_batchSize) * NB_INPUT_VALUES();
     std::vector<__half> halfInput(inputElements);
@@ -584,5 +591,6 @@ bool Engine::runInference(float* obs, float* value, float* piA, float* piB,
     copy(outputs.movesLeft, movesLeft, batch);
     copy(outputs.arrivals, arrivals, batch * NB_ARRIVALS_VALUES);
     copy(outputs.thinkGain, thinkGain, batch * NB_THINK_GAIN_VALUES);
+    copy(outputs.wait, wait, batch * NB_WAIT_VALUES);
     return true;
 }

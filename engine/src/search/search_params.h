@@ -1093,6 +1093,14 @@ struct RuntimeConfig {
     UtilityStdevStats* utilityStdevStats = nullptr;
     float enhancedChecksThreshold = 0.0f;
     float rootEpsilonGreedy = 0.0f;
+    // Wait head (docs/time_strength_runs.md, main repo; UCI UseWaitHead,
+    // selfplay --wait-head): at every expansion, root and below
+    // (SearchThread::process_batch), add the network's "wait" output for a
+    // board to that board's pass logit before the softmax, so every joint
+    // action that passes on that board gets its prior scaled by exp(w / T)
+    // before the priors are normalised. Off (the default), or a network
+    // without the output: the priors are as before, bit for bit.
+    bool useWaitHead = false;
 };
 
 /// RuntimeConfig::hybridEventLands: below every root child, below the hybrid sit only, never.

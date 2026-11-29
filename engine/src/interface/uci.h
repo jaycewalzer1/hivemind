@@ -27,6 +27,7 @@ private:
     friend class UCIContinuityFix3Peer;
     friend class UCIDiagFixesPeer;
     friend class UCIHybridPeer;
+    friend class UCIWaitHeadPeer;
 
     std::thread* mainSearchThread;
     std::unique_ptr<Agent> agent;

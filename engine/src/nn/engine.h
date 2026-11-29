@@ -72,10 +72,17 @@ public:
         // Spec v7 think_gain head (NB_THINK_GAIN_VALUES logits per position,
         // boards A and B), when the network has it. Not used by the search.
         const __half* thinkGain = nullptr;
+        // Wait head (docs/time_strength_runs.md, main repo): NB_WAIT_VALUES
+        // additive pass-logit offsets per position (boards A and B), when
+        // the network has the output "wait". The search adds them only with
+        // RuntimeConfig::useWaitHead (UCI UseWaitHead, selfplay --wait-head).
+        const __half* wait = nullptr;
     };
 
     /// Values per position of the think_gain output (one logit per board).
     static constexpr int NB_THINK_GAIN_VALUES = 2;
+    /// Values per position of the wait output (one pass-logit offset per board).
+    static constexpr int NB_WAIT_VALUES = 2;
 
     explicit Engine(int deviceId, int batchSize = SearchParams::BATCH_SIZE);
     ~Engine();
@@ -93,7 +100,7 @@ public:
     bool runInference(float* obs, float* value, float* piA, float* piB,
                       float* wdl, float* movesLeft, size_t workerIndex = 0,
                       const float* wideExtras = nullptr, float* arrivals = nullptr,
-                      float* thinkGain = nullptr);
+                      float* thinkGain = nullptr, float* wait = nullptr);
 
     bool runInferenceHalf(const __half* obs, HalfInferenceOutputs& outputs,
                           size_t workerIndex = 0, const float* wideExtras = nullptr);
@@ -131,6 +138,8 @@ public:
     bool hasArrivals() const { return !m_arrivalsName.empty(); }
     /// Whether the loaded network has the spec v7 think_gain head.
     bool hasThinkGain() const { return !m_thinkGainName.empty(); }
+    /// Whether the loaded network has the wait head's output ("wait").
+    bool hasWait() const { return !m_waitName.empty(); }
 
     /// Human-readable backend name, e.g. "TensorRT" or "ONNX Runtime".
     static const char* backendName();
@@ -164,6 +173,9 @@ private:
         void* deviceThinkGainBuffer = nullptr;
         void* hostThinkGainHalf = nullptr;
         void* spareThinkGainHalf = nullptr;
+        void* deviceWaitBuffer = nullptr;
+        void* hostWaitHalf = nullptr;
+        void* spareWaitHalf = nullptr;
         void* hostValueHalf = nullptr;
         void* hostPolicyAHalf = nullptr;
         void* hostPolicyBHalf = nullptr;
@@ -213,6 +225,7 @@ private:
     std::string m_jointFactorsBName;
     std::string m_arrivalsName;
     std::string m_thinkGainName;
+    std::string m_waitName;
     size_t m_jointFactorRank = 0;
 
 #if defined(HIVEMIND_BACKEND_TENSORRT)

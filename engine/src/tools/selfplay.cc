@@ -1468,6 +1468,9 @@ SeatClockGameResult play_seat_clock_game(
                 // Rank 9: forced playouts (off unless --forced-playouts-k).
                 config.forced.apply(searchOptions.search);
             }
+            // Wait head (off unless --wait-head): both teams; an opponent
+            // network without the output (it13) adds nothing.
+            searchOptions.search.useWaitHead = config.waitHead;
             searchOptions.clock = clock;
             if (config.wave2.hybrid.mode != HybridMode::OFF) {
                 // Spec v6: the trigger reads this decision's durative clock.
@@ -2369,6 +2372,7 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                 searchOptions.search.rootDirichletEpsilon = cap.dirichletEpsilon;
                 searchOptions.search.rootNoiseSeed = selfplay_seed(runId, gameIndex * config.maxMacroPlies + macroPly);
                 config.forced.apply(searchOptions.search);  // rank 9, off by default
+                searchOptions.search.useWaitHead = config.waitHead;  // off by default
                 if (config.clockModel) {
                     searchOptions.clock = time;
                     if (config.wave2.durativeTree) {
@@ -2636,6 +2640,11 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                   << (thinkSearchTotal > 0 ? thinkScaleTotal / static_cast<double>(thinkSearchTotal) : 1.0)
                   << " over " << thinkSearchTotal << " searches, " << thinkMissingTotal
                   << " without a think_gain head" << std::defaultfloat << '\n';
+    }
+    if (config.waitHead) {
+        std::cout << "selfplay wait head: on, the network "
+                  << (engines.front()->hasWait() ? "has" : "has no")
+                  << " wait output" << '\n';
     }
     if (resignChecks > 0) {
         std::cout << "selfplay resign check: " << resignChecks

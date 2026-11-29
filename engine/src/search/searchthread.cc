@@ -1364,6 +1364,11 @@ void SearchThread::process_batch(
                 ? inferenceOutputs.jointFactorsB
                     + inferenceIdx * jointFactorRank * jointVocabularySize
                 : nullptr;
+            // Wait head: this row's pass-logit offsets (boards A, B), only
+            // when asked for and the network has the output.
+            const __half* batchWait = runtimeConfig.useWaitHead && inferenceOutputs.wait
+                ? inferenceOutputs.wait + inferenceIdx * Engine::NB_WAIT_VALUES
+                : nullptr;
 
             // Whether the team at this leaf may sit, from the clock state its
             // path reached it with.
@@ -1384,8 +1389,14 @@ void SearchThread::process_batch(
                 priorsA.push_back(1.0f);
             } else {
                 // On turn with legal moves - can also pass (MOVE_NONE)
-                priorsA = get_normalized_probability(
-                    batchPiA, ctx.policyIndicesA, runtimeConfig.policyTemperature);
+                // Wait head: the pass logit raised by the offset first. Not
+                // on a planned board, whose pass entries are "decide later".
+                priorsA = batchWait && ctx.plannedBoard != BOARD_A
+                    ? get_normalized_probability_with_pass_offset(
+                          batchPiA, ctx.policyIndicesA, runtimeConfig.policyTemperature,
+                          __half2float(batchWait[BOARD_A]))
+                    : get_normalized_probability(
+                          batchPiA, ctx.policyIndicesA, runtimeConfig.policyTemperature);
             }
             
             if (ctx.actionsB.size() == 1) {
@@ -1393,8 +1404,12 @@ void SearchThread::process_batch(
                 priorsB.push_back(1.0f);
             } else {
                 // On turn with legal moves - can also pass (MOVE_NONE)
-                priorsB = get_normalized_probability(
-                    batchPiB, ctx.policyIndicesB, runtimeConfig.policyTemperature);
+                priorsB = batchWait && ctx.plannedBoard != BOARD_B
+                    ? get_normalized_probability_with_pass_offset(
+                          batchPiB, ctx.policyIndicesB, runtimeConfig.policyTemperature,
+                          __half2float(batchWait[BOARD_B]))
+                    : get_normalized_probability(
+                          batchPiB, ctx.policyIndicesB, runtimeConfig.policyTemperature);
             }
             if (ctx.plannedBoard >= 0) {
                 // Fix 2: the planned seat's policy (supplied drops at their

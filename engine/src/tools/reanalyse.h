@@ -73,6 +73,8 @@ struct ReanalyseConfig {
     // Rank 9: the source run's --forced-playouts-* and
     // --policy-target-pruning (not in the state file: pass the same ones).
     ForcedPlayouts forced;
+    // Wait head: the source run's --wait-head (not in the state file).
+    bool waitHead = false;
     size_t chunkPositions = 250'000;
     size_t gamesPerBatch = 64;
 };

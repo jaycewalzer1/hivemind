@@ -325,6 +325,7 @@ Engine::ExecutionState::~ExecutionState() {
     if (deviceJointFactorsBBuffer) cudaFree(deviceJointFactorsBBuffer);
     if (deviceArrivalsBuffer) cudaFree(deviceArrivalsBuffer);
     if (deviceThinkGainBuffer) cudaFree(deviceThinkGainBuffer);
+    if (deviceWaitBuffer) cudaFree(deviceWaitBuffer);
     if (hostObsHalf) cudaFreeHost(hostObsHalf);
     if (hostLegacyObsHalf) cudaFreeHost(hostLegacyObsHalf);
     if (hostValueHalf) cudaFreeHost(hostValueHalf);
@@ -336,9 +337,10 @@ Engine::ExecutionState::~ExecutionState() {
     if (hostJointFactorsBHalf) cudaFreeHost(hostJointFactorsBHalf);
     if (hostArrivalsHalf) cudaFreeHost(hostArrivalsHalf);
     if (hostThinkGainHalf) cudaFreeHost(hostThinkGainHalf);
+    if (hostWaitHalf) cudaFreeHost(hostWaitHalf);
     for (void* spare : {spareValueHalf, sparePolicyAHalf, sparePolicyBHalf, spareWdlHalf,
                         spareMovesLeftHalf, spareJointFactorsAHalf, spareJointFactorsBHalf,
-                        spareArrivalsHalf, spareThinkGainHalf}) {
+                        spareArrivalsHalf, spareThinkGainHalf, spareWaitHalf}) {
         if (spare) cudaFreeHost(spare);
     }
     if (stream) cudaStreamDestroy(stream);
@@ -644,6 +646,7 @@ bool Engine::initializeResources() {
     m_jointFactorsBName.clear();
     m_arrivalsName.clear();
     m_thinkGainName.clear();
+    m_waitName.clear();
     m_jointFactorRank = 0;
 
     auto normalizedName = [](std::string name) {
@@ -686,6 +689,10 @@ bool Engine::initializeResources() {
             } else if ((lowerName == "moves_left" || lowerName == "plys_to_end_out") &&
                        outputElements == 1) {
                 m_movesLeftName = tensorName;
+            } else if (lowerName == "wait" && outputElements == NB_WAIT_VALUES) {
+                // Wait head: pass-logit offsets per board, copied back; the
+                // search adds them only with RuntimeConfig::useWaitHead.
+                m_waitName = tensorName;
             } else if (lowerName == "think_gain" && outputElements == NB_THINK_GAIN_VALUES) {
                 // Spec v7 think_gain head: copied back, read by think_policy.h.
                 m_thinkGainName = tensorName;
@@ -767,6 +774,7 @@ bool Engine::initializeResources() {
         * (NB_POLICY_VALUES() + 1) * sizeof(__half);
     size_t arrivalsSize = m_batchSize * NB_ARRIVALS_VALUES * sizeof(__half);
     size_t thinkGainSize = m_batchSize * NB_THINK_GAIN_VALUES * sizeof(__half);
+    size_t waitSize = m_batchSize * NB_WAIT_VALUES * sizeof(__half);
 
     m_executionStates.reserve(SearchParams::NUM_SEARCH_THREADS);
     for (int workerIndex = 0; workerIndex < SearchParams::NUM_SEARCH_THREADS; ++workerIndex) {
@@ -795,6 +803,12 @@ bool Engine::initializeResources() {
             (!checkCuda(cudaMalloc(&state->deviceThinkGainBuffer, thinkGainSize), "cudaMalloc(think gain)") ||
              !checkCuda(cudaMallocHost(&state->hostThinkGainHalf, thinkGainSize), "cudaMallocHost(think gain)") ||
              !checkCuda(cudaMallocHost(&state->spareThinkGainHalf, thinkGainSize), "cudaMallocHost(spare think gain)"))) {
+            return false;
+        }
+        if (!m_waitName.empty() &&
+            (!checkCuda(cudaMalloc(&state->deviceWaitBuffer, waitSize), "cudaMalloc(wait)") ||
+             !checkCuda(cudaMallocHost(&state->hostWaitHalf, waitSize), "cudaMallocHost(wait)") ||
+             !checkCuda(cudaMallocHost(&state->spareWaitHalf, waitSize), "cudaMallocHost(spare wait)"))) {
             return false;
         }
         state->context.reset(m_engine->createExecutionContext());
@@ -853,6 +867,11 @@ bool Engine::initializeResources() {
             std::cerr << "Failed to bind the think_gain output" << std::endl;
             return false;
         }
+        if (!m_waitName.empty() &&
+            !state->context->setTensorAddress(m_waitName.c_str(), state->deviceWaitBuffer)) {
+            std::cerr << "Failed to bind the wait output" << std::endl;
+            return false;
+        }
 
         // TensorRT graph capture mutates execution-context state and its
         // documented capture recipe uses global mode.  Doing this lazily in
@@ -888,7 +907,8 @@ bool Engine::initializeResources() {
 
 bool Engine::runInference(float* obs, float* value, float* piA, float* piB,
                           float* wdl, float* movesLeft, size_t workerIndex,
-                          const float* wideExtras, float* arrivals, float* thinkGain) {
+                          const float* wideExtras, float* arrivals, float* thinkGain,
+                          float* wait) {
     if (!obs || !value || !piA || !piB || !wdl || !movesLeft ||
         workerIndex >= m_executionStates.size()) {
         return false;
@@ -919,6 +939,9 @@ bool Engine::runInference(float* obs, float* value, float* piA, float* piB,
     }
     if (thinkGain && outputs.thinkGain && hasThinkGain()) {
         halvesToFloats(outputs.thinkGain, thinkGain, m_batchSize * NB_THINK_GAIN_VALUES);
+    }
+    if (wait && outputs.wait && hasWait()) {
+        halvesToFloats(outputs.wait, wait, m_batchSize * NB_WAIT_VALUES);
     }
 
     return true;
@@ -1024,6 +1047,15 @@ bool Engine::enqueueInferenceHalfImpl(const __half* obs, size_t workerIndex,
         state.inferencePending = false;
         return false;
     }
+    if (!m_waitName.empty() &&
+        !checkCuda(cudaMemcpyAsync(state.hostWaitHalf, state.deviceWaitBuffer,
+                                   m_batchSize * NB_WAIT_VALUES * sizeof(__half),
+                                   cudaMemcpyDeviceToHost, state.stream),
+                   "cudaMemcpyAsync(wait)")) {
+        cudaStreamSynchronize(state.stream);
+        state.inferencePending = false;
+        return false;
+    }
     if (m_jointFactorRank > 0 &&
         (!checkCuda(cudaMemcpyAsync(state.hostJointFactorsAHalf, state.deviceJointFactorsABuffer, jointFactorsSize, cudaMemcpyDeviceToHost, state.stream),
                     "cudaMemcpyAsync(joint factors A)") ||
@@ -1067,6 +1099,7 @@ bool Engine::synchronizeInferenceHalf(HalfInferenceOutputs& outputs,
     outputs.jointFactorRank = m_jointFactorRank;
     outputs.arrivals = static_cast<const __half*>(state.hostArrivalsHalf);
     outputs.thinkGain = static_cast<const __half*>(state.hostThinkGainHalf);
+    outputs.wait = static_cast<const __half*>(state.hostWaitHalf);
     // The caller reads these until its next synchronize; the next enqueue
     // writes the other set.
     std::swap(state.hostValueHalf, state.spareValueHalf);
@@ -1078,6 +1111,7 @@ bool Engine::synchronizeInferenceHalf(HalfInferenceOutputs& outputs,
     std::swap(state.hostJointFactorsBHalf, state.spareJointFactorsBHalf);
     std::swap(state.hostArrivalsHalf, state.spareArrivalsHalf);
     std::swap(state.hostThinkGainHalf, state.spareThinkGainHalf);
+    std::swap(state.hostWaitHalf, state.spareWaitHalf);
 
     return true;
 }

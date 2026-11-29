@@ -157,6 +157,11 @@ struct SelfPlayConfig {
     // Strength plan rank 9 (tools/selfplay_forced.h): forced playouts at
     // the root and policy target pruning. Off by default (k = 0).
     ForcedPlayouts forced;
+    // Wait head (docs/time_strength_runs.md, main repo): every search adds
+    // its network's "wait" offsets to the pass logits
+    // (RuntimeConfig::useWaitHead). A network without the output (it13, a
+    // fresh iteration 1 generator) searches as before. Off by default.
+    bool waitHead = false;
     // Tests: called before every search of a seat-clock game.
     std::function<void(const SearchObservation&)> searchObserver;
 

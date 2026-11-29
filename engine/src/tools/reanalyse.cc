@@ -248,6 +248,7 @@ GameOutput reanalyse_game(const ReanalyseConfig& config, size_t runNodes, const 
             ? state.epsilon : (config.dirichlet ? config.dirichletEpsilon : 0.0f);
         options.search.rootNoiseSeed = state.noiseSeed;
         config.forced.apply(options.search);  // rank 9, off by default
+        options.search.useWaitHead = config.waitHead;  // off by default
         if (state.clockSet) {
             options.clock = state.clock;
         }

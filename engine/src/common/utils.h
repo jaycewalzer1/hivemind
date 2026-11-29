@@ -242,6 +242,42 @@ inline std::vector<float> get_normalized_probability(
     return normalize_logits(logits, temperature);
 }
 
+/// The policy index of each action (get_fast_policy_index; -1 = not representable).
+inline std::vector<int> fast_policy_indices(const std::vector<Stockfish::Move>& actions,
+                                            Stockfish::Color sideToMove) {
+    std::vector<int> indices;
+    indices.reserve(actions.size());
+    for (Stockfish::Move action : actions) {
+        indices.push_back(get_fast_policy_index(action, sideToMove));
+    }
+    return indices;
+}
+
+/**
+ * Wait head (docs/time_strength_runs.md, main repo): the priors above with
+ * @p passOffset added to the pass logit (policy index 0, MOVE_NONE) as read
+ * from the network, before the temperature and the softmax. The ratios
+ * between the other actions are unchanged. An offset of 0, or a non-finite
+ * one, gives exactly the priors of get_normalized_probability.
+ */
+template <typename T>
+inline std::vector<float> get_normalized_probability_with_pass_offset(
+    const T* policyOutput, const std::vector<int>& policyIndices,
+    float temperature, float passOffset) {
+    std::vector<float> logits(policyIndices.size());
+    const bool offset = std::isfinite(passOffset) && passOffset != 0.0f;
+    for (size_t i = 0; i < policyIndices.size(); ++i) {
+        const int policyIdx = policyIndices[i];
+        logits[i] = policyIdx >= 0
+            ? policy_value_to_float(policyOutput[policyIdx])
+            : -std::numeric_limits<float>::infinity();
+        if (offset && policyIdx == 0) {
+            logits[i] += passOffset;
+        }
+    }
+    return normalize_logits(logits, temperature);
+}
+
 template <typename T>
 inline std::vector<float> get_normalized_probability(
     const T* policyOutput, const std::vector<Stockfish::Move>& actions,

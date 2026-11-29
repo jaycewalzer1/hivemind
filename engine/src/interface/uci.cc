@@ -604,6 +604,22 @@ void UCI::setoption(std::istringstream& is) {
         }
         (checks ? searchConfig.enhancedChecksThreshold : searchConfig.rootEpsilonGreedy) = setting;
         std::cout << "info string " << name << " set to " << permille << std::endl;
+    } else if (name == "UseWaitHead") {
+        // Wait head (docs/time_strength_runs.md, main repo): the network's
+        // "wait" offsets on the pass logits of every expansion. Off by default.
+        if (value == "true" || value == "false") {
+            const bool on = value == "true";
+            // Retained nodes hold priors made without (or with) the offsets.
+            if (on != searchConfig.useWaitHead && agent) {
+                agent->reset_search_state();
+            }
+            searchConfig.useWaitHead = on;
+            std::cout << "info string UseWaitHead set to " << value << std::endl;
+            if (on && !engines.empty() && engines[0] && !engines[0]->hasWait()) {
+                std::cout << "info string warning the network has no wait output;"
+                             " UseWaitHead changes nothing" << std::endl;
+            }
+        }
     } else if (name == "PWMassNormalize") {
         if (value == "true" || value == "false") {
             searchConfig.pwMassNormalize = value == "true";
@@ -1060,6 +1076,7 @@ void UCI::send_uci_response() {
     cout << "option name VarianceScaledCpuct type check default false" << endl;
     cout << "option name EnhancedChecksPermille type spin default 0 min 0 max 1000" << endl;
     cout << "option name RootEpsilonGreedyPermille type spin default 0 min 0 max 1000" << endl;
+    cout << "option name UseWaitHead type check default false" << endl;
     cout << "option name MateProbe type check default "
          << (SearchParams::ENABLE_MATE_PROBE ? "true" : "false") << endl;
     cout << "option name FrozenRace type check default "
@@ -1359,8 +1376,9 @@ void UCI::policy() {
     // Run inference
     std::vector<float> arrivals(loadedBatchSize * NB_ARRIVALS_VALUES, 0.0f);
     std::vector<float> thinkGain(loadedBatchSize * Engine::NB_THINK_GAIN_VALUES, 0.0f);
+    std::vector<float> wait(loadedBatchSize * Engine::NB_WAIT_VALUES, 0.0f);
     if (!engine->runInference(obs, value, piA, piB, wdl, movesLeft, 0, wideExtras.data(),
-                              arrivals.data(), thinkGain.data())) {
+                              arrivals.data(), thinkGain.data(), wait.data())) {
         cerr << "Inference failed" << endl;
         delete[] obs;
         delete[] value;
@@ -1394,6 +1412,13 @@ void UCI::policy() {
         cout << "Think gain: " << 1.0f / (1.0f + std::exp(-thinkGain[0])) << " "
              << 1.0f / (1.0f + std::exp(-thinkGain[1])) << endl;
     }
+    if (engine->hasWait()) {
+        // Wait head: the pass-logit offsets, boards A and B; the priors
+        // below include them when UseWaitHead is on, as the search does.
+        cout << "Wait offset: " << wait[0] << " " << wait[1]
+             << (searchConfig.useWaitHead ? " (applied)" : " (not applied; UseWaitHead false)")
+             << endl;
+    }
     cout << endl;
 
     // Board A policy
@@ -1403,6 +1428,10 @@ void UCI::policy() {
         actionsA.push_back(Stockfish::MOVE_NONE);  // Add sit option
         vector<float> priorsA = get_normalized_probability(
             piA, actionsA, BOARD_A, board);
+        if (engine->hasWait() && searchConfig.useWaitHead) {
+            priorsA = get_normalized_probability_with_pass_offset(
+                piA, fast_policy_indices(actionsA, board.side_to_move(BOARD_A)), 1.0f, wait[0]);
+        }
         
         // Sort by probability (descending)
         vector<size_t> indices = argsort(priorsA);
@@ -1423,6 +1452,10 @@ void UCI::policy() {
         actionsB.push_back(Stockfish::MOVE_NONE);  // Add sit option
         vector<float> priorsB = get_normalized_probability(
             piB, actionsB, BOARD_B, board);
+        if (engine->hasWait() && searchConfig.useWaitHead) {
+            priorsB = get_normalized_probability_with_pass_offset(
+                piB, fast_policy_indices(actionsB, board.side_to_move(BOARD_B)), 1.0f, wait[1]);
+        }
         
         // Sort by probability (descending)
         vector<size_t> indices = argsort(priorsB);
