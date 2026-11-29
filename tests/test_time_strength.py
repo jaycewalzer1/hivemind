@@ -537,3 +537,126 @@ def test_rl_loop_off_is_as_before_and_on_passes_the_trainer_flags(tmp_path, monk
     assert command[-3:] == ["--train-heads", "time", "--wait-head"]
     marker = json.loads((on.runs / "rl-it1" / "stages" / "train.done").read_text())
     assert marker["heads_trainer_args"] == ["--train-heads", "time", "--wait-head"]
+
+
+# --- audit 2026-11-29: the pass-vs-move split under --train-heads strength, mass weighting --------------------
+
+def pass_share(model, batch):
+    """Mean P(pass) over the boards where the pass and a move are legal, per board."""
+    out = []
+    with torch.no_grad():
+        logits = model(batch["planes"])[1]
+    for board_logits, (_, legal, mask) in zip(logits, batch["policy"]):
+        z, valid = train.pass_logit(board_logits, legal, mask)
+        out.append(float(torch.sigmoid(z[valid]).mean()))
+    return out
+
+
+def test_the_pass_anchor_is_zero_at_the_reference_and_pulls_the_pass_logit(search_batch):
+    model = tiny(**WIDE).train()
+    heads = train.Heads("strength")
+    heads.pass_ref = tiny(**WIDE).eval()
+    per_row, _ = train._loss_rows(model.eval(), search_batch, heads=heads)
+    loss, count = per_row["pass_anchor"]
+    assert loss.abs().max() < 1e-5 and count.sum() > 0
+    # against another reference the term is positive and gives the pass logit a gradient (plain strength gives none)
+    heads.pass_ref = tiny(seed=4, **WIDE).eval()
+    kept = {}
+    def keep(module, inputs, output):
+        output.retain_grad()
+        kept["out"] = output
+
+    model.policy_head.register_forward_hook(keep)
+    model.train()
+    weights = train.head_weights(WEIGHTS, "strength", 1.0)
+    for table in weights.values():
+        table["pass_anchor"] = 1.0
+    total, terms, _ = train.losses(model, search_batch, weights, heads=heads)
+    assert terms["pass_anchor"] > 0
+    total.backward()
+    assert kept["out"].grad[:, 0].abs().max() > 0
+    # a narrow reference reads the narrow planes of the wide inputs (it13 against its widened copy: zero)
+    narrow = tiny()
+    widened = tiny(**WIDE)
+    widened.load_state_dict(widen_to_wide_planes(narrow.state_dict()), strict=False)
+    heads = train.Heads("strength")
+    heads.pass_ref, heads.pass_ref_narrow = narrow, True
+    per_row, _ = train._loss_rows(widened.eval(), search_batch, heads=heads)
+    assert per_row["pass_anchor"][0].abs().max() < 1e-5
+
+
+def test_strength_training_drifts_the_pass_split_and_the_pass_anchor_holds_it(tmp_path, monkeypatch, search_batch):
+    """The audit's measurement in small: non-pass CE alone moves P(pass) (the pass is plane 0 of the shared policy
+    conv); with --pass-anchor-weight it stays near the generator's."""
+    init = save_checkpoint(tmp_path / "init.pt", tiny(**WIDE), {**TINY, **WIDE})
+    before = pass_share(tiny(**WIDE), search_batch)
+    drift = {}
+    for name, flags in (("free", []), ("held", ["--pass-anchor-weight", "10"])):
+        saved, history = run_trainer(train, tmp_path, monkeypatch, name, init, "--train-heads", "strength",
+                                     "--lr", "0.05", "--trunk-lr", "0.05", *flags, steps=12)
+        model = tiny(**WIDE)
+        model.load_state_dict(saved["model"])
+        drift[name] = max(abs(a - b) for a, b in zip(pass_share(model.eval(), search_batch), before))
+        if flags:
+            assert "search_pass_anchor" in history[-1] and math.isfinite(history[-1]["search_pass_anchor"])
+    assert drift["held"] < 0.5 * drift["free"], drift
+
+
+def test_non_pass_mass_weighting():
+    target, legal, mask = synthetic_policy()
+    target = target.clone()
+    target[0] = 0
+    target[0, 0], target[0, 100] = 0.99, 0.01  # 99% of the visits on the pass
+    batch_policy = [(target, legal, mask), synthetic_policy(seed=1)]
+    model_logits = [torch.randn(legal.shape), torch.randn(legal.shape)]
+
+    class Fake(torch.nn.Module):
+        arrivals_head = None
+        think_gain_head = None
+
+        def forward(self, planes):
+            rows = planes.shape[0]
+            return (torch.zeros(rows, 1), model_logits, None, torch.zeros(rows, 3), torch.zeros(rows, 1))
+
+    batch = {"planes": torch.zeros(6, 1), "policy": batch_policy, "wdl": torch.zeros(6, 3),
+             "value": torch.zeros(6), "moves_left": torch.zeros(6)}
+    plain, _ = train._loss_rows(Fake(), batch, heads=train.Heads("strength"))
+    heads = train.Heads("strength")
+    heads.mass_weight = True
+    weighted, _ = train._loss_rows(Fake(), batch, heads=heads)
+    assert torch.equal(plain["policy_a"][0], weighted["policy_a"][0])  # the per-row losses are the same
+    expected = plain["policy_a"][1] * (1 - target[:, 0])
+    assert torch.allclose(weighted["policy_a"][1], expected) and weighted["policy_a"][1][0] == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize("flags, message", [
+    (["--pass-anchor-weight", "1"], "go with --train-heads strength"),
+    (["--non-pass-mass-weight"], "go with --train-heads strength"),
+    (["--train-heads", "strength", "--pass-anchor-model", "x.pt"], "needs --pass-anchor-weight"),
+    (["--train-heads", "strength", "--pass-anchor-weight", "-1"], "must be >= 0"),
+])
+def test_pass_anchor_refusals(tmp_path, monkeypatch, capsys, flags, message):
+    init = save_checkpoint(tmp_path / "init.pt", tiny(**WIDE), {**TINY, **WIDE})
+    with pytest.raises(SystemExit):
+        run_trainer(train, tmp_path, monkeypatch, "x", init, *flags)
+    assert message in capsys.readouterr().err
+
+
+def test_rl_loop_hooks_pass_the_pass_anchor(tmp_path):
+    parser = argparse.ArgumentParser()
+    time_strength.add_arguments(parser)
+    parser.add_argument("--think-labels", action="store_true")
+    ref = tmp_path / "ref.pt"
+    ref.write_bytes(b"x")
+    args = parser.parse_args(["--train-heads", "strength", "--pass-anchor-weight", "2", "--pass-anchor-model",
+                              str(ref), "--non-pass-mass-weight"])
+    time_strength.validate(args, parser)
+    assert time_strength.trainer_args(args) == ["--train-heads", "strength", "--pass-anchor-weight", "2.0",
+                                                "--pass-anchor-model", str(ref.resolve()), "--non-pass-mass-weight"]
+    off = parser.parse_args([])
+    time_strength.validate(off, parser)
+    assert time_strength.trainer_args(off) == []
+    for argv in (["--pass-anchor-weight", "1"], ["--non-pass-mass-weight"], ["--train-heads", "time",
+                                                                              "--non-pass-mass-weight"]):
+        with pytest.raises(SystemExit):
+            time_strength.validate(parser.parse_args(argv), parser)

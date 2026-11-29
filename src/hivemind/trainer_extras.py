@@ -11,10 +11,24 @@ command, the train marker and every file are as before.
                             the exported network is unchanged).
   --train-seed S            null arm: distill-train --seed S instead of the iteration number, so a retrain that
                             differs only in seed is one flag.
+  --human-data DIR..        rank 10: distill-train --human-data DIR.. --human-weight W [--human-fraction F]
+                            (BPGN chunks, hivemind.data.bpgn, as a supervised mix-in; their pass is out of the loss).
+  --selfplay-engine-args S  ranks 2 and 9 in any run (league, pace included): engine selfplay flags added to every
+                            self-play segment but validation, from an allowlist (SELFPLAY_ALLOWED: the playout cap's
+                            --deep-*/--fast-*/--cap-seed-salt, rank 9's --forced-playouts-*/--policy-target-pruning);
+                            refused with --search-balance (its plan sets the cap) and --think-labels (the labels'
+                            reanalyse would replay the games without them). Recorded in each segment's marker.
 
 rl-loop hooks: add_arguments, validate, trainer_args, active, train_seed. Standard library only, like
 hivemind.time_strength.
 """
+import shlex
+from pathlib import Path
+
+# Engine selfplay flags --selfplay-engine-args may pass (each takes one value).
+SELFPLAY_ALLOWED = ("--deep-fraction", "--deep-multiplier", "--fast-nodes", "--fast-policy-mask", "--fast-dirichlet",
+                    "--deep-dirichlet", "--cap-seed-salt", "--forced-playouts-k", "--forced-playouts-edges",
+                    "--policy-target-pruning")
 
 
 def add_arguments(parser):
@@ -29,6 +43,17 @@ def add_arguments(parser):
                             "(loss weight 0.15 unless --opp-reply-weight); the exported network is unchanged")
     group.add_argument("--opp-reply-weight", type=float, default=None,
                        help="distill-train --opp-reply-weight (needs --opp-reply-head)")
+    group.add_argument("--human-data", nargs="+", type=Path, default=[],
+                       help="distill-train --human-data (rank 10): BPGN chunk files or directories mixed into "
+                            "every batch; needs --human-weight > 0")
+    group.add_argument("--human-weight", type=float, default=0.0,
+                       help="distill-train --human-weight (needs --human-data)")
+    group.add_argument("--human-fraction", type=float, default=None,
+                       help="distill-train --human-fraction (default the trainer's 0.125; needs --human-data)")
+    group.add_argument("--selfplay-engine-args", default="", metavar="ARGS",
+                       help="Engine selfplay flags for every non-validation segment (ranks 2 and 9), e.g. "
+                            "'--forced-playouts-k 2 --policy-target-pruning true'; only "
+                            + ", ".join(SELFPLAY_ALLOWED))
     group.add_argument("--train-seed", type=int, default=None,
                        help="The trainer's --seed (default: the iteration number, as before); a seed-only null "
                             "arm is the same run with another value")
@@ -47,6 +72,36 @@ def validate(args, parser):
         parser.error("--opp-reply-weight needs --opp-reply-head and must be >= 0")
     if (opp or surprise) and getattr(args, "train_heads", "all") == "time":
         parser.error("--opp-reply-head and --surprise-weight train the trunk and policy: not with --train-heads time")
+    raw = getattr(args, "selfplay_engine_args", "") or ""
+    if raw:
+        try:
+            words = shlex.split(raw)
+        except ValueError as error:
+            parser.error(f"--selfplay-engine-args: {error}")
+        if len(words) % 2:
+            parser.error("--selfplay-engine-args: every flag takes one value")
+        bad = [w for w in words[::2] if w not in SELFPLAY_ALLOWED]
+        if bad:
+            parser.error(f"--selfplay-engine-args: {', '.join(bad)} not allowed (only {', '.join(SELFPLAY_ALLOWED)})")
+        if len(set(words[::2])) != len(words[::2]):
+            parser.error("--selfplay-engine-args: a flag given twice")
+        if getattr(args, "search_balance", False):
+            parser.error("--selfplay-engine-args: not with --search-balance (its plan sets the playout cap)")
+        if getattr(args, "think_labels", False):
+            parser.error("--selfplay-engine-args: not with --think-labels (the labels' reanalyse would replay the "
+                         "games without them)")
+    human = getattr(args, "human_data", []) or []
+    if bool(human) != (getattr(args, "human_weight", 0.0) > 0):
+        parser.error("--human-data and --human-weight > 0 go together")
+    if getattr(args, "human_fraction", None) is not None and (not human or not 0 < args.human_fraction <= 1):
+        parser.error("--human-fraction needs --human-data and must be in (0, 1]")
+    if human:
+        if getattr(args, "train_heads", "all") == "time":
+            parser.error("--human-data trains the policy: not with --train-heads time")
+        args.human_data = [Path(p).expanduser().resolve() for p in human]
+        missing = [str(p) for p in args.human_data if not p.exists()]
+        if missing:
+            parser.error(f"--human-data: not found: {', '.join(missing)}")
 
 
 def trainer_args(args):
@@ -63,7 +118,18 @@ def trainer_args(args):
         weight = getattr(args, "opp_reply_weight", None)
         if weight is not None:
             extra += ["--opp-reply-weight", str(weight)]
+    human = getattr(args, "human_data", []) or []
+    if human:
+        extra += ["--human-data", *[str(p) for p in human], "--human-weight", str(args.human_weight)]
+        if getattr(args, "human_fraction", None) is not None:
+            extra += ["--human-fraction", str(args.human_fraction)]
     return extra
+
+
+def selfplay_args(args):
+    """--selfplay-engine-args as a list ([] off)."""
+    raw = getattr(args, "selfplay_engine_args", "") or ""
+    return shlex.split(raw) if raw else []
 
 
 def train_seed(args, iteration):

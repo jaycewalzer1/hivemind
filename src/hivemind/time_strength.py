@@ -43,6 +43,15 @@ def add_arguments(parser):
     group.add_argument("--kl-anchor-model", type=Path, default=None,
                        help="The anchor's training checkpoint (default: the lineage's it13, "
                             "hivemind.network.DESTINATIONS['clock-it13-checkpoint'])")
+    group.add_argument("--pass-anchor-weight", type=float, default=0.0, metavar="W",
+                       help="distill-train --pass-anchor-weight (needs --train-heads strength): hold each board's "
+                            "pass-vs-move split at --pass-anchor-model's (default: the iteration's starting "
+                            "checkpoint). 0 (default): off")
+    group.add_argument("--pass-anchor-model", type=Path, default=None,
+                       help="distill-train --pass-anchor-model (needs --pass-anchor-weight > 0)")
+    group.add_argument("--non-pass-mass-weight", action="store_true",
+                       help="distill-train --non-pass-mass-weight (needs --train-heads strength): policy rows "
+                            "weighted by their target's non-pass share")
 
 
 def default_anchor():
@@ -74,6 +83,17 @@ def validate(args, parser):
         parser.error("--kl-anchor-model needs --kl-anchor-weight > 0")
     if weight and mode == "time":
         parser.error("--kl-anchor-weight trains the policy: not with --train-heads time")
+    pass_weight = getattr(args, "pass_anchor_weight", 0.0)
+    if pass_weight < 0:
+        parser.error("--pass-anchor-weight must be >= 0")
+    if getattr(args, "pass_anchor_model", None) is not None:
+        if not pass_weight:
+            parser.error("--pass-anchor-model needs --pass-anchor-weight > 0")
+        args.pass_anchor_model = Path(args.pass_anchor_model).expanduser().resolve()
+        if not args.pass_anchor_model.is_file():
+            parser.error(f"--pass-anchor-model: no checkpoint at {args.pass_anchor_model}")
+    if (pass_weight or getattr(args, "non_pass_mass_weight", False)) and mode != "strength":
+        parser.error("--pass-anchor-weight and --non-pass-mass-weight go with --train-heads strength")
     if weight:
         anchor = Path(args.kl_anchor_model or default_anchor()).expanduser().resolve()
         if not anchor.is_file():
@@ -103,6 +123,13 @@ def trainer_args(args):
         model = getattr(args, "kl_anchor_model", None)
         if model is not None:
             extra += ["--kl-anchor-model", str(model)]
+    pass_weight = getattr(args, "pass_anchor_weight", 0.0)
+    if pass_weight:
+        extra += ["--pass-anchor-weight", str(pass_weight)]
+        if getattr(args, "pass_anchor_model", None) is not None:
+            extra += ["--pass-anchor-model", str(args.pass_anchor_model)]
+    if getattr(args, "non_pass_mass_weight", False):
+        extra += ["--non-pass-mass-weight"]
     return extra
 
 

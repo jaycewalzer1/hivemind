@@ -732,6 +732,13 @@ class Loop:
         extra += self.option("wave2_options").engine_args()
         extra += cap
         extra += think
+        # --selfplay-engine-args (strength plan ranks 2 and 9, hivemind.trainer_extras): never for validation.
+        passthrough = trainer_extras.selfplay_args(self.args) if name != "val" else []
+        if passthrough:
+            missing = [f for f in passthrough[::2] if not engine_supports(self.args.selfplay_engine, f)]
+            if missing:
+                raise StageFailed(f"{name}: {self.args.selfplay_engine} lacks {', '.join(missing)}")
+            extra += passthrough
         command = selfplay.engine_command(self.args.selfplay_engine, self.generator_sp1, games, seed,
                                           data, records, self.args.parallel_games, extra)
         if planned is not None:
@@ -759,6 +766,8 @@ class Loop:
         marker = {"games": games, "seed": seed, "positions": positions, "generator": generator}
         if not self.option("wave2_options").is_stock:
             marker["wave2"] = self.option("wave2_options").as_dict()
+        if passthrough:
+            marker["selfplay_engine_args"] = passthrough
         if self.option("label_check"):
             labels = label_report(log, data)
             self.log(f"it{self.n} {name} labels: {labels['games']} games, {labels['records']} records, "

@@ -501,5 +501,40 @@ def test_human_data_trains_as_its_own_weighted_group(tmp_path, monkeypatch, caps
     terms = {name: 1.0 for name in ("policy_a", "policy_b", "wdl", "value", "moves_left")}
     with_human = {"raw": terms, "search": terms, "human": {k: 0.5 * v for k, v in terms.items()}}
     total, _, _ = train.losses(net, rows, with_human)
-    flat, _, _ = train.losses(net, rows, {"raw": terms, "search": terms})
+    # (audit 2026-11-29: the human rows' pass is out of the policy loss, so the flat reference takes it out too)
+    no_pass = dict(rows, policy=train.human_non_pass(rows["policy"], rows["source"]))
+    flat, _, _ = train.losses(net, no_pass, {"raw": terms, "search": terms})
     torch.testing.assert_close(total, 0.5 * flat)
+
+
+def test_human_rows_never_teach_the_pass(tmp_path):
+    """audit 2026-11-29: a BPGN record's target is one-hot on the move played with the pass legal, so under --train-heads
+    all every human row would push P(pass) toward 0 ("never wait"). The pass is out of human rows' policy loss;
+    every other row is exactly as before."""
+    from hivemind.architectures.twin_board import get_twin_board_model
+    from hivemind.distill import train
+
+    _, human = _chunks(tmp_path)
+    chunk = read_chunk(human / "human_0.dst")
+    rows = DistillDataset([chunk], torch.device("cpu"), source=2).batch(torch.arange(8))
+    assert any(bool(legal[:, train.PASS_INDEX].any()) for _, legal, _ in rows["policy"])
+    out = train.human_non_pass(rows["policy"], rows["source"])
+    for (target, legal, mask), (t2, l2, m2) in zip(rows["policy"], out):
+        assert not l2[m2, train.PASS_INDEX].any() and (t2[:, train.PASS_INDEX] == 0).all()
+    search = dict(rows, source=torch.ones_like(rows["source"]))
+    for before, after in zip(search["policy"], train.human_non_pass(search["policy"], search["source"])):
+        assert all(torch.equal(a, b) for a, b in zip(before, after))
+    # the pass logit gets no gradient from human rows under the default --train-heads all
+    torch.manual_seed(0)
+    net = get_twin_board_model("twin-s").train()
+    kept = {}
+
+    def keep(module, inputs, output):
+        output.retain_grad()
+        kept["out"] = output
+
+    net.policy_head.register_forward_hook(keep)
+    terms = {name: 1.0 for name in ("policy_a", "policy_b")}
+    total, _, _ = train.losses(net, rows, {"raw": terms, "search": terms, "human": terms})
+    total.backward()
+    assert kept["out"].grad[:, 0].abs().max() == 0 and kept["out"].grad[:, 1:].abs().max() > 0

@@ -40,7 +40,7 @@ from hivemind.paths import PROJECT_ROOT
 
 
 TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "think_gain", "wait", "kl_anchor",
-         "opp_reply")
+         "opp_reply", "pass_anchor")
 # Wave 2b arrivals loss: per piece type P, N, B, R, Q, the same in all four
 # pockets; a lost queen in a partner's pocket matters most.
 ARRIVALS_TYPE_WEIGHTS = (1.0, 2.0, 2.0, 2.0, 4.0)
@@ -71,7 +71,7 @@ TRAIN_HEADS = ("all", "strength", "time")
 # Parameters --train-heads time trains and --train-heads strength freezes.
 TIME_HEADS = ("wait_head.", "think_gain_head.")
 # Terms --train-heads time leaves at weight 0 (their parameters are frozen).
-STRENGTH_TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "kl_anchor")
+STRENGTH_TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "kl_anchor", "pass_anchor")
 # Strength plan rank 7 (docs/time_strength_runs.md section 8): the opponent-reply term's weight when on.
 DEFAULT_OPP_REPLY_WEIGHT = 0.15
 
@@ -90,6 +90,10 @@ class Heads:
         # Strength plan ranks 7 and 6 (section 8): the opponent-reply term, and surprise weighting with its
         # prior network (frozen, eval; prior_narrow like anchor_narrow).
         self.opp_reply, self.surprise, self.prior, self.prior_narrow = opp_reply, surprise, prior, prior_narrow
+        # Audit 2026-11-29 (strength mode): pass_ref, the frozen network whose pass-vs-move split the pass anchor
+        # holds (pass_ref_narrow like anchor_narrow), and mass_weight, each row's policy loss weighted by the
+        # target's non-pass share.
+        self.pass_ref, self.pass_ref_narrow, self.mass_weight = None, False, False
 
 
 def opp_reply_loss(logits, targets):
@@ -160,6 +164,41 @@ def non_pass_targets(target, legal, mask):
     mask = mask & (mass.squeeze(1) > 0) & legal.any(1)
     legal[~mask] = True
     return target / mass.clamp_min(1e-8), legal, mask
+
+
+def human_non_pass(policies, source):
+    """--human-data rows (source 2) with the pass taken out (non_pass_targets): a BPGN record labels the move a
+    human played, and a human wait is not in it (it shows up as a later move), so a target of 0 on the legal pass
+    would teach "never wait". Every other row is returned exactly as it was (torch.where)."""
+    if source is None:
+        return policies
+    human = source == 2
+    out = []
+    for target, legal, mask in policies:
+        t2, l2, m2 = non_pass_targets(target, legal, mask)
+        rows = human.unsqueeze(1)
+        out.append((torch.where(rows, t2, target), torch.where(rows, l2, legal), torch.where(human, m2, mask)))
+    return out
+
+
+def pass_anchor_loss(policy_logits, ref_logits, policy_targets):
+    """The pass anchor (--pass-anchor-weight, under --train-heads strength): per board where the pass and a move
+    are legal, BCE of sigmoid(z) against sigmoid(z_ref), z = pass_logit (P(pass) of the legal softmax) and z_ref
+    the reference network's; the non-pass policy loss leaves z free, this holds the pass-vs-move split where the
+    reference has it. `policy_targets`: the batch's own (target, legal, mask), the pass legal. Per row: (mean
+    over the valid boards, their number)."""
+    losses, valids = [], []
+    for logits, ref, (_, legal, mask) in zip(policy_logits, ref_logits, policy_targets):
+        z, valid = pass_logit(logits, legal, mask)
+        z_ref, _ = pass_logit(ref.detach(), legal, mask)
+        target = torch.sigmoid(z_ref)
+        # minus the target's own entropy, so the term is 0 at the reference (a KL on the binary split)
+        floor = F.binary_cross_entropy_with_logits(z_ref, target, reduction="none")
+        losses.append(F.binary_cross_entropy_with_logits(z, target, reduction="none") - floor)
+        valids.append(valid.float())
+    loss, valid = torch.stack(losses, 1), torch.stack(valids, 1)
+    count = valid.sum(1)
+    return (loss * valid).sum(1) / count.clamp_min(1), count
 
 
 def pass_logit(logits, legal, mask):
@@ -289,11 +328,12 @@ def wdl_target(batch, q_blend=0.0):
     return torch.where(q_blend_rows(batch).unsqueeze(1), blended, outcome)
 
 
-def _loss_rows(model, batch, q_blend=0.0, heads=None):
+def _loss_rows(model, batch, q_blend=0.0, heads=None, human=False):
     """Loss numerators and target masks before normalization. `q_blend` mixes
     root Q into the WDL target (wdl_target); 0 is the outcome alone. `heads`
     (Heads) adds --train-heads strength's non-pass policy, the wait term and
-    the KL anchor; None is today's loss."""
+    the KL anchor; None is today's loss. `human` (--human-data): those rows' pass out of the policy loss
+    (human_non_pass)."""
     opp_reply = None
     if heads is not None and heads.opp_reply:
         outputs, opp_reply = model.forward_with_opp_reply(batch["planes"])
@@ -302,13 +342,20 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None):
     value, (policy_a, policy_b), _, wdl_logits, plys = outputs[:5]
     per_row = {}
     policies = batch["policy"]
+    if human:
+        policies = human_non_pass(policies, batch.get("source"))
     if heads is not None and heads.mode == "strength":
         policies = [non_pass_targets(*policy) for policy in policies]
-    for name, logits, (target, legal, mask) in (("policy_a", policy_a, policies[0]),
-                                                ("policy_b", policy_b, policies[1])):
+    for board, (name, logits, (target, legal, mask)) in enumerate((("policy_a", policy_a, policies[0]),
+                                                                   ("policy_b", policy_b, policies[1]))):
         # The engine softmaxes over legal moves and the pass only; so does the loss.
         log_probs = F.log_softmax(logits.float().masked_fill(~legal, float("-inf")), dim=1)
-        per_row[name] = (-torch.where(legal, target * log_probs, 0.0).sum(1), mask.float())
+        valid = mask.float()
+        if heads is not None and heads.mass_weight:
+            # --non-pass-mass-weight: a row counts by the share of its search visits not on the pass, so a row the
+            # search spent almost all on the pass does not teach the moves from a handful of visits at full weight.
+            valid = valid * (1 - batch["policy"][board][0][:, PASS_INDEX].float()).clamp(0, 1)
+        per_row[name] = (-torch.where(legal, target * log_probs, 0.0).sum(1), valid)
     has_wdl = (batch["wdl"].sum(1) > 0).float()
     per_row["wdl"] = (-(wdl_target(batch, q_blend) * F.log_softmax(wdl_logits.float(), dim=1)).sum(1), has_wdl)
     per_row["value"] = ((value.float().squeeze(1) - batch["value"]) ** 2, torch.ones_like(has_wdl))
@@ -330,6 +377,14 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None):
         with torch.no_grad():
             anchor_a, anchor_b = heads.anchor(planes)[1]
         per_row["kl_anchor"] = kl_anchor_loss((policy_a, policy_b), (anchor_a, anchor_b), policies)
+    if heads is not None and heads.pass_ref is not None:
+        planes = batch["planes"]
+        if heads.pass_ref_narrow:
+            from hivemind.wide import narrow_inputs
+            planes = narrow_inputs(planes)
+        with torch.no_grad():
+            ref_a, ref_b = heads.pass_ref(planes)[1]
+        per_row["pass_anchor"] = pass_anchor_loss((policy_a, policy_b), (ref_a, ref_b), batch["policy"])
     if opp_reply is not None and "opp_reply" in batch:
         per_row["opp_reply"] = opp_reply_loss(opp_reply, batch["opp_reply"])
     return per_row, (value, policy_a, policy_b)
@@ -354,8 +409,9 @@ def losses(model, batch, weights, q_blend=0.0, heads=None):
     validation metrics (evaluate) keep the outcome target, so runs with
     different lambdas report comparable losses. `heads`: _loss_rows.
     """
-    per_row, outputs = (_loss_rows(model, batch, q_blend, heads=heads) if heads is not None
-                        else _loss_rows(model, batch, q_blend))
+    human = {"human": True} if isinstance(weights, dict) and "human" in weights else {}
+    per_row, outputs = (_loss_rows(model, batch, q_blend, heads=heads, **human) if heads is not None
+                        else _loss_rows(model, batch, q_blend, **human))
     # --surprise-weight (strength plan rank 6): a weighted mean within each source; validation is unweighted.
     row_weight = surprise_weights(batch, heads) if heads is not None and heads.surprise else None
     total, terms = 0.0, {}
@@ -594,6 +650,15 @@ def main():
     group.add_argument("--kl-anchor-model", type=Path, default=None,
                        help="The anchor's training checkpoint (default: twin-s-clock-it13's, "
                             "hivemind.network.DESTINATIONS['clock-it13-checkpoint'])")
+    group.add_argument("--pass-anchor-weight", type=float, default=0.0, metavar="W",
+                       help="Under --train-heads strength: add W * the binary KL of P(pass) (the pass-vs-move "
+                            "split of the legal softmax, per board) to --pass-anchor-model's, so the split the "
+                            "non-pass loss leaves free stays where the reference has it. 0 (default): off")
+    group.add_argument("--pass-anchor-model", type=Path, default=None,
+                       help="The pass anchor's checkpoint (default: --init, the iteration's generator in rl-loop)")
+    group.add_argument("--non-pass-mass-weight", action="store_true",
+                       help="Under --train-heads strength: weight each row's policy loss by its target's non-pass "
+                            "share (1 - target[pass]), so rows the search spent almost all on the pass count little")
     group = parser.add_argument_group("strength plan extras (talisman docs/time_strength_runs.md section 8)")
     group.add_argument("--opp-reply-head", action="store_true",
                        help="Rank 7: add (or keep) the opponent-reply head and train it on the other team's next "
@@ -625,12 +690,22 @@ def main():
         parser.error("--kl-anchor-model needs --kl-anchor-weight > 0")
     if args.kl_anchor_weight and args.train_heads == "time":
         parser.error("--kl-anchor-weight trains the policy: not with --train-heads time")
+    if args.pass_anchor_weight < 0:
+        parser.error("--pass-anchor-weight must be >= 0")
+    if args.pass_anchor_model is not None and not args.pass_anchor_weight:
+        parser.error("--pass-anchor-model needs --pass-anchor-weight > 0")
+    if (args.pass_anchor_weight or args.non_pass_mass_weight) and args.train_heads != "strength":
+        parser.error("--pass-anchor-weight and --non-pass-mass-weight go with --train-heads strength")
+    if args.pass_anchor_weight and args.pass_anchor_model is None and args.init is None:
+        parser.error("--pass-anchor-weight needs a reference: --init or --pass-anchor-model")
     if args.opp_reply_weight is not None and (not args.opp_reply_head or args.opp_reply_weight < 0):
         parser.error("--opp-reply-weight needs --opp-reply-head and must be >= 0")
     if not 0 <= args.surprise_weight <= 1:
         parser.error("--surprise-weight must be in [0, 1]")
     if args.surprise_prior is not None and not args.surprise_weight:
         parser.error("--surprise-prior needs --surprise-weight > 0")
+    if args.human_data and args.train_heads == "time":
+        parser.error("--human-data trains the policy: not with --train-heads time")
     if args.surprise_weight and args.surprise_prior is None and args.init is None:
         parser.error("--surprise-weight needs a prior: --init or --surprise-prior")
     if (args.opp_reply_head or args.surprise_weight) and args.train_heads == "time":
@@ -743,6 +818,18 @@ def main():
                   + (" (on the narrow planes of the wide inputs)" if anchor_narrow else ""), flush=True)
         heads = Heads(args.train_heads, wait=has_wait and args.train_heads != "strength", anchor=anchor,
                       anchor_narrow=anchor_narrow)
+        if args.pass_anchor_weight:
+            ref_source = args.pass_anchor_model or args.init
+            if not Path(ref_source).is_file():
+                raise SystemExit(f"--pass-anchor-weight: no checkpoint at {ref_source}")
+            heads.pass_ref, heads.pass_ref_narrow = frozen_policy_net(ref_source, model, "--pass-anchor-model")
+            for table in weights.values():
+                table["pass_anchor"] = args.pass_anchor_weight
+            print(f"pass anchor {ref_source} at weight {args.pass_anchor_weight}"
+                  + (" (on the narrow planes of the wide inputs)" if heads.pass_ref_narrow else ""), flush=True)
+        if args.non_pass_mass_weight:
+            heads.mass_weight = True
+            print("policy rows weighted by their non-pass share", flush=True)
         if args.opp_reply_head:
             heads.opp_reply = True
             opp_weight = DEFAULT_OPP_REPLY_WEIGHT if args.opp_reply_weight is None else args.opp_reply_weight
@@ -843,6 +930,8 @@ def main():
         heads.anchor = heads.anchor.to(device)
     if heads is not None and heads.prior is not None:
         heads.prior = heads.prior.to(device)
+    if heads is not None and heads.pass_ref is not None:
+        heads.pass_ref = heads.pass_ref.to(device)
     if device.type == "cuda" and not args.no_compile:
         # In place, so state_dict keys are unchanged. The whole model does not
         # compile (its heads return views of shared tensors).

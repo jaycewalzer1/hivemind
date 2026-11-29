@@ -361,3 +361,69 @@ def test_rl_loop_off_is_as_before_and_on_passes_the_trainer_flags(tmp_path, monk
     marker = json.loads((on.runs / "rl-it1" / "stages" / "train.done").read_text())
     assert marker["extras_trainer_args"] == ["--search-q-blend", "0.15", "--opp-reply-head"]
     assert marker["train_seed"] == 9
+
+
+# --- audit 2026-11-29: ranks 2, 9 and 10 reachable from rl-loop -----------------------------------------------
+
+def test_hooks_for_human_data_and_selfplay_engine_args(tmp_path):
+    human = tmp_path / "human"
+    human.mkdir()
+    args = hook_args("--human-data", str(human), "--human-weight", "0.5", "--human-fraction", "0.25",
+                     "--selfplay-engine-args", "--forced-playouts-k 2 --policy-target-pruning true")
+    assert trainer_extras.trainer_args(args) == ["--human-data", str(human.resolve()), "--human-weight", "0.5",
+                                                 "--human-fraction", "0.25"]
+    assert trainer_extras.selfplay_args(args) == ["--forced-playouts-k", "2", "--policy-target-pruning", "true"]
+    assert trainer_extras.selfplay_args(hook_args()) == [] and trainer_extras.selfplay_args(argparse.Namespace()) == []
+    assert trainer_extras.selfplay_args(hook_args("--selfplay-engine-args", "--deep-fraction 0.25 --fast-nodes 100")) \
+        == ["--deep-fraction", "0.25", "--fast-nodes", "100"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--human-weight", "0.5"], ["--human-data", "nowhere"], ["--human-data", "nowhere", "--human-weight", "1"],
+    ["--human-fraction", "0.1"],
+    ["--selfplay-engine-args", "--model x"], ["--selfplay-engine-args", "--forced-playouts-k"],
+    ["--selfplay-engine-args", "--fast-nodes 1 --fast-nodes 2"], ["--selfplay-engine-args", "--pace-k-min 80"],
+])
+def test_hook_validation_ranks_2_9_10(argv):
+    with pytest.raises(SystemExit):
+        hook_args(*argv)
+
+
+def test_selfplay_engine_args_refusals(tmp_path):
+    human = tmp_path / "h"
+    human.mkdir()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train-heads", default="all")
+    parser.add_argument("--search-balance", action="store_true")
+    parser.add_argument("--think-labels", action="store_true")
+    trainer_extras.add_arguments(parser)
+    for argv in (["--search-balance", "--selfplay-engine-args", "--forced-playouts-k 2"],
+                 ["--think-labels", "--selfplay-engine-args", "--forced-playouts-k 2"],
+                 ["--train-heads", "time", "--human-data", str(human), "--human-weight", "1"]):
+        with pytest.raises(SystemExit):
+            trainer_extras.validate(parser.parse_args(argv), parser)
+
+
+def test_rl_loop_passes_selfplay_engine_args_and_human_data(tmp_path, monkeypatch):
+    from test_rl_loop_search_balance import World
+    from hivemind.cli.rl_loop import StageFailed
+
+    human = tmp_path / "human"
+    human.mkdir()
+    on = World(tmp_path / "on", rl_loop, monkeypatch, selfplay_engine_args="--deep-fraction 0.25 --fast-nodes 100",
+               human_data=[human], human_weight=0.5)
+    on.loop().run(1, 1)
+    sp = [c for c in on.commands if isinstance(c, list) and len(c) > 1 and c[1] == "selfplay"]
+    val = [c for c in sp if "/val" in " ".join(c)]
+    assert val and all("--deep-fraction" not in c for c in val)
+    games = [c for c in sp if c not in val]
+    assert games and all(c[-4:] == ["--deep-fraction", "0.25", "--fast-nodes", "100"] for c in games)
+    marker = json.loads((on.runs / "rl-it1" / "stages" / "seg00.done").read_text())
+    assert marker["selfplay_engine_args"] == ["--deep-fraction", "0.25", "--fast-nodes", "100"]
+    assert "selfplay_engine_args" not in json.loads((on.runs / "rl-it1" / "stages" / "val.done").read_text())
+    command = next(c for c in on.commands if "distill-train" in c)
+    assert command[-4:] == ["--human-data", str(human), "--human-weight", "0.5"]
+    # a flag the engine does not list is a stage failure, not a silent run without it
+    off = World(tmp_path / "off", rl_loop, monkeypatch, selfplay_engine_args="--forced-playouts-k 2")
+    with pytest.raises((StageFailed, SystemExit)):
+        off.loop().run(1, 1)
