@@ -47,7 +47,7 @@ for arm, scores in cfg["pairs"][role].items():
         f.write("part\tpair_index\topening_id\tcontender_team\tscore_pair\tgame_ids\n")
         for i, s in enumerate(scores):
             f.write(f"{1 + i % 4}\t{i // 4}\t{i}\tT1,T2\t{s}\tp1,p2\n")
-    json.dump({"arm": arm, "score": sum(scores) / len(scores), "pairs": len(scores)},
+    json.dump({"arm": arm, "score": sum(scores) / len(scores) if scores else None, "pairs": len(scores)},
               open(os.path.join(net, arm, "summary.json"), "w"))
 open(os.path.join(net, "done"), "w").write("x\n")
 EOF
@@ -449,3 +449,125 @@ def test_think_on_follows_the_think_flags(monkeypatch, tmp_path, capsys):
             rl_loop.main()
         assert seen["args"].think_on is on and seen["args"].league_on is False
 
+
+
+
+# ---------------------------------------------------------------- --gate2-rule (the promotion rule)
+
+PRE_RULE = "4657cd6"  # rl_loop.py before --gate2-rule
+
+
+@pytest.fixture(scope="module")
+def pre_rule():
+    """rl_loop.py before --gate2-rule (RL_LOOP_RULE_REF, default 4657cd6), loaded as its own module."""
+    import importlib.util
+    import os
+    import subprocess
+    ref = os.environ.get("RL_LOOP_RULE_REF") or PRE_RULE
+    source = subprocess.run(["git", "show", f"{ref}:src/hivemind/cli/rl_loop.py"], cwd=rl_loop.PROJECT_ROOT,
+                            capture_output=True, text=True)
+    if source.returncode:
+        pytest.skip(f"no rl_loop.py at git {ref}")
+    path = Path(__file__).parent / "__pycache__" / "rl_loop_pre_rule_snapshot.py"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(source.stdout)
+    spec = importlib.util.spec_from_file_location("rl_loop_pre_rule_snapshot", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def timeless(files):
+    """A snapshot without the gate's wall-clock fields (gate2.started, "hours")."""
+    out = {}
+    for name, data in files.items():
+        if name.endswith("gate2.started"):
+            continue
+        if name.endswith("gate2.done"):
+            marker = json.loads(data)
+            marker.pop("hours", None)
+            data = json.dumps(marker).encode()
+        out[name] = data
+    return out
+
+
+# league1 it2's shape: equal d -0.015, free d +0.02, sum +0.005 (the sum promotes it).
+BASE = [1.0, 0.0] * 100
+IT2_INC = {"equal": BASE, "free": BASE}
+IT2_CAND = {"equal": [0.0 if i % 2 == 0 and i < 6 else s for i, s in enumerate(BASE)],
+            "free": [1.0 if i % 2 and i < 8 else s for i, s in enumerate(BASE)]}
+
+
+@pytest.mark.parametrize("candidate, incumbent", [(GOOD, EVEN), (WORSE, EVEN), (IT2_CAND, IT2_INC)])
+def test_the_default_rule_is_the_gate_before_the_flag(tmp_path, monkeypatch, pre_rule, candidate, incumbent):
+    old = gate_world(tmp_path, monkeypatch, module=pre_rule, name="old", candidate=candidate, incumbent=incumbent)
+    old.loop().run(1, 2)
+    new = gate_world(tmp_path, monkeypatch, name="new", candidate=candidate, incumbent=incumbent,
+                     **{k: v for k, v in rl_loop.V7_DEFAULTS.items() if k.startswith("gate2_rule")
+                        or k in sum(rl_loop.GATE2_RULE_KNOBS.values(), ())})
+    new.loop().run(1, 2)
+    assert new.commands == old.commands
+    assert timeless(snapshot(new)) == timeless(snapshot(old))
+
+
+def test_equal_first_refuses_what_the_sum_promoted(tmp_path, monkeypatch):
+    world = gate_world(tmp_path, monkeypatch, candidate=IT2_CAND, incumbent=IT2_INC, gate2_rule="equal_first")
+    world.loop().run(1, 1)
+    gate = done(world, "gate2")
+    assert gate["promoted"] is False
+    assert gate["reason"].startswith("no equal gain (d - 0 SE -0.015 below 0) [equal_first]")
+    assert gate["settings"]["rule"] == "equal_first" and gate["settings"]["min_gain"] == 0.0
+    assert gate["settings"]["promote_z"] == 0.0 and "sprt_elo1" not in gate["settings"]
+    assert gate["rule"]["name"] == "equal_first" and gate["rule"]["equal_d_low"] == pytest.approx(-0.015)
+    assert gate["arms"]["equal"]["missing"] == [] and gate["arms"]["equal"]["candidate_pairs"] == 200
+    promote = done(world, "promote")
+    assert promote["promoted"] is False and promote["gate2"]["rule"] == gate["rule"]
+    assert world.generator.read_bytes() == b"generator"
+    log = (world.runs / "rl-loop.log").read_text()
+    assert "files in " in log and ", rule equal_first min_gain 0 promote_z 0)" in log
+
+
+def test_sprt_promotes_on_an_accept(tmp_path, monkeypatch):
+    world = gate_world(tmp_path, monkeypatch, gate2_rule="sprt", gate2_sprt_elo1=20.0)
+    world.loop().run(1, 1)
+    gate = done(world, "gate2")
+    assert gate["promoted"] is True and gate["rule"]["decision"] == "accept" and gate["rule"]["elo1"] == 20.0
+    assert gate["reason"].startswith("promoted [sprt]: equal SPRT [0, 20] LLR +")
+    assert gate["settings"]["rule"] == "sprt" and gate["settings"]["sprt_alpha"] == 0.05
+    assert done(world, "promote")["promoted"] is True
+
+
+def test_new2_an_incumbent_arm_with_no_pairs(tmp_path, monkeypatch):
+    """Talisman audit NEW-2: the incumbent's free arm merged with 0 pairs (cached, final) made every candidate
+    "incomplete" under sum; equal_first names it and decides on the equal arm."""
+    cand = {"equal": [1.0 if i % 2 and i < 10 else s for i, s in enumerate(BASE)], "free": BASE}
+    inc = {"equal": BASE, "free": []}
+    old = gate_world(tmp_path, monkeypatch, candidate=cand, incumbent=inc, name="sum")
+    old.loop().run(1, 1)
+    assert done(old, "gate2")["reason"] == "incomplete: free 0 of 150 pairs"
+    world = gate_world(tmp_path, monkeypatch, candidate=cand, incumbent=inc, name="first",
+                       gate2_rule="equal_first")
+    world.loop().run(1, 1)
+    gate = done(world, "gate2")
+    assert gate["arms"]["free"]["missing"] == ["incumbent"] and gate["promoted"] is True
+    assert gate["reason"].endswith("free not compared (incumbent merged with 0 pairs; the free arm only blocks)")
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--gate2-rule", "sprt"], "need --gate2"),
+    (["--gate2", "--gate2-min-gain", "0.01"], "need the --gate2-rule they belong to"),
+    (["--gate2", "--gate2-rule", "sprt", "--gate2-promote-z", "1"], "--gate2-promote-z need the --gate2-rule"),
+    (["--gate2", "--gate2-rule", "equal_first", "--gate2-sprt-elo1", "5"], "--gate2-sprt-elo1 need the"),
+    (["--gate2", "--gate2-rule", "equal_first", "--gate2-promote-z", "9"], "--gate2-promote-z in [0, 5]"),
+    (["--gate2", "--gate2-rule", "sprt", "--gate2-sprt-elo1", "-1"], "must be above --gate2-sprt-elo0"),
+    (["--gate2", "--gate2-rule", "sprt", "--gate2-sprt-alpha", "0.5"], "must be in (0, 0.5)"),
+    (["--gate2", "--gate2-rule", "median"], "invalid choice"),
+])
+def test_the_gate2_rule_flags_are_checked(monkeypatch, capsys, tmp_path, argv, message):
+    script = gate_script(tmp_path)
+    extra = ["--gate2-script", str(script)] if "--gate2" in argv else []
+    monkeypatch.setattr(sys, "argv", ["rl-loop", *argv, *extra])
+    with pytest.raises(SystemExit) as raised:
+        rl_loop.main()
+    assert raised.value.code == 2
+    assert message in capsys.readouterr().err

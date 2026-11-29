@@ -104,6 +104,11 @@ networks are done, hivemind.gate2 decides (promote iff both arms are complete
 and neither drops, and d_equal + d_free >= 0); not done by --gate2-timeout-h
 (from stages/gate2.started, so a resumed job keeps the clock) is not promoted.
 A failing script is logged and called again at the next poll, never fatal.
+--gate2-rule picks the decision (hivemind.gate2.decide): sum (default, the rule
+above), equal_first (the equal arm must not drop and must gain, d - z SE >=
+--gate2-min-gain; the free arm only blocks) or sprt (Wald's test on the equal
+arm's paired results, --gate2-sprt-elo0/-elo1/-alpha/-beta; only an accept
+promotes; with --exploit it replaces the target arm's significance test).
 
 With --league/--pace (hivemind.league) and --think-* (hivemind.think) the loop
 calls those modules' hooks (spec v7 3.5): a league plan frozen in
@@ -327,8 +332,15 @@ WAVE2_DEFAULTS = {"wave2_options": wave2.STOCK, "label_check": False, "no_gate":
 V7_DEFAULTS = {"gate2": False, "gate2_script": None, "gate2_games": 400, "gate2_parts": 4, "gate2_base_ms": 60000,
                "gate2_free_k": 160, "gate2_equal_k": 110, "gate2_seed_base": 7000, "gate2_opp_sit": "observed",
                "gate2_drop_margin": two_score.DROP_MARGIN, "gate2_min_pairs": two_score.MIN_PAIRS,
-               "gate2_poll_s": 300.0, "gate2_timeout_h": 10.0, "league_on": False, "think_on": False}
+               "gate2_poll_s": 300.0, "gate2_timeout_h": 10.0, "league_on": False, "think_on": False,
+               "gate2_rule": "sum", "gate2_min_gain": two_score.DEFAULT_MIN_GAIN,
+               "gate2_promote_z": two_score.DEFAULT_PROMOTE_Z, "gate2_sprt_elo0": two_score.SPRT_ELO0,
+               "gate2_sprt_elo1": two_score.SPRT_ELO1, "gate2_sprt_alpha": two_score.SPRT_ALPHA,
+               "gate2_sprt_beta": two_score.SPRT_BETA}
 GATE2_ARMS = "equal free"
+# --gate2-rule: the knobs of each rule other than sum (none of them is read under sum).
+GATE2_RULE_KNOBS = {"equal_first": ("gate2_min_gain", "gate2_promote_z"),
+                    "sprt": ("gate2_sprt_elo0", "gate2_sprt_elo1", "gate2_sprt_alpha", "gate2_sprt_beta")}
 
 
 # --search-balance: engine flags of the playout cap and the state dump, which validation never gets.
@@ -1441,6 +1453,21 @@ class Loop:
                 "equal_k": self.option("gate2_equal_k"), "seed_base": self.option("gate2_seed_base"),
                 "opp_sit": self.option("gate2_opp_sit"), "arms": GATE2_ARMS.split()}
 
+    def gate2_rule(self):
+        """--gate2-rule and its knobs: ("sum", {}) by default, else (rule, {knob: value}) as the markers keep them."""
+        rule = self.option("gate2_rule")
+        return rule, {name[len("gate2_"):]: self.option(name) for name in GATE2_RULE_KNOBS.get(rule, ())}
+
+    def gate2_decide(self, cand_dir, inc_dir):
+        """hivemind.gate2.decide under --gate2-rule; the default sum calls it exactly as before the flag."""
+        rule, knobs = self.gate2_rule()
+        if rule == "sum":
+            return two_score.decide(cand_dir, inc_dir, self.option("gate2_drop_margin"), self.option("gate2_min_pairs"))
+        names = {"min_gain": "min_gain", "promote_z": "promote_z", "sprt_elo0": "elo0", "sprt_elo1": "elo1",
+                 "sprt_alpha": "alpha", "sprt_beta": "beta"}
+        return two_score.decide(cand_dir, inc_dir, self.option("gate2_drop_margin"), self.option("gate2_min_pairs"),
+                                rule=rule, **{names[k]: v for k, v in knobs.items()})
+
     def write_once(self, path, value):
         """Write `value` as JSON to `path` unless it is there; refuse other content already there."""
         if path.is_file():
@@ -1522,8 +1549,7 @@ class Loop:
                 break
             self.check_stop()
             time.sleep(self.option("gate2_poll_s"))
-        decision = two_score.decide(dirs["candidate"], dirs["incumbent"], self.option("gate2_drop_margin"),
-                                    self.option("gate2_min_pairs"))
+        decision = self.gate2_decide(dirs["candidate"], dirs["incumbent"])
         if timed_out:
             decision["promoted"] = False
             decision["reason"] = (f"incomplete: not done after {self.option('gate2_timeout_h'):g} h "
@@ -1533,6 +1559,10 @@ class Loop:
         marker["settings"] = {**settings, "drop_margin": self.option("gate2_drop_margin"),
                               "min_pairs": self.option("gate2_min_pairs"),
                               "timeout_h": self.option("gate2_timeout_h")}
+        rule, knobs = self.gate2_rule()
+        if rule != "sum":  # --gate2-rule: the rule, its settings and its numbers (sum's marker is as before)
+            marker["settings"].update(rule=rule, **knobs)
+            marker["rule"] = decision["rule"]
         marker["hours"] = round((time.time() - started) / 3600, 3)
         self.log(f"it{self.n} gate2: {'promote' if decision['promoted'] else 'no promotion'} ({decision['reason']})")
         self.mark("gate2", marker)
@@ -1627,7 +1657,10 @@ class Loop:
         decision = exploit.decide(dirs["candidate"], dirs["incumbent"], exploit.TARGET_ARM[target], floor,
                                   self.option("gate2_drop_margin"), self.option("gate2_min_pairs"),
                                   self.option("exploit_min_gain"), self.option("exploit_floor"),
-                                  self.option("exploit_promote_z"))
+                                  self.option("exploit_promote_z"),
+                                  **({} if self.option("gate2_rule") == "sum" else
+                                     {"rule": "sprt", "sprt": {k[len("sprt_"):]: v
+                                                               for k, v in self.gate2_rule()[1].items()}}))
         if timed_out:
             decision["promoted"] = False
             decision["reason"] = (f"incomplete: not done after {self.option('gate2_timeout_h'):g} h ("
@@ -1642,6 +1675,9 @@ class Loop:
                               "exploit_min_gain": self.option("exploit_min_gain"),
                               "exploit_promote_z": self.option("exploit_promote_z"),
                               "arms_by_role": arms, **({"env": extra} if extra else {})}
+        rule, knobs = self.gate2_rule()
+        if rule != "sum":
+            marker["settings"].update(rule=rule, **knobs)
         marker["hours"] = round((time.time() - started) / 3600, 3)
         marker["exploit"] = decision["exploit"]
         x = decision["exploit"]
@@ -1677,7 +1713,9 @@ class Loop:
         self.mark("promote", {"promoted": promoted, "score": score,
                               **({"sprt": decision} if "sprt" in result else {}),
                               **({"gate2": {"promoted": gate["promoted"], "arms": gate["arms"],
-                                            "reason": gate["reason"]}} if gate is not None else {}),
+                                            "reason": gate["reason"],
+                                            **({"rule": gate["rule"]} if "rule" in gate else {})}}
+                                 if gate is not None else {}),
                               **({"exploit": exploit.promote_summary(gate)}
                                  if gate is not None and "exploit" in gate else {})})
 
@@ -2114,8 +2152,11 @@ class Loop:
                  + (f", real-clock gate {self.option('gate2_games')} games a network and arm at "
                     f"{self.option('gate2_base_ms')} ms (k {self.option('gate2_equal_k')}/"
                     f"{self.option('gate2_free_k')}, "
-                    f"{gate2_script(self.option('gate2_script'))}, files in {self.gate2_root})"
-                    if self.option("gate2") else "")
+                    f"{gate2_script(self.option('gate2_script'))}, files in {self.gate2_root}"
+                    + ("" if self.option("gate2_rule") == "sum" else
+                       f", rule {self.option('gate2_rule')} "
+                       + " ".join(f"{k} {v:g}" for k, v in self.gate2_rule()[1].items()))
+                    + ")" if self.option("gate2") else "")
                  + (f", exploiter of {self.option('exploit')} at k {self.option('exploit_k')} (floor "
                     f"{self.option('exploit_floor'):g}, self share {self.option('exploit_self_share'):g})"
                     if self.option("exploit") else ""))
@@ -2350,6 +2391,22 @@ def main():
     parser.add_argument("--gate2-timeout-h", type=float, default=10.0,
                         help="With --gate2, hours after which an unfinished gate does not promote "
                              "(default: %(default)s)")
+    parser.add_argument("--gate2-rule", choices=two_score.RULES, default="sum",
+                        help="With --gate2, the promotion rule: sum (d_equal + d_free >= 0, spec v7), equal_first "
+                             "(the equal arm decides, the free arm only blocks) or sprt (sequential test on the equal "
+                             "arm's paired results) (default: %(default)s; hivemind.gate2.decide)")
+    parser.add_argument("--gate2-min-gain", type=float, default=two_score.DEFAULT_MIN_GAIN,
+                        help="With --gate2-rule equal_first, the least equal gain d - z SE (default: %(default)s)")
+    parser.add_argument("--gate2-promote-z", type=float, default=two_score.DEFAULT_PROMOTE_Z,
+                        help="With --gate2-rule equal_first, z of d - z SE (default: %(default)s: d alone)")
+    parser.add_argument("--gate2-sprt-elo0", type=float, default=two_score.SPRT_ELO0,
+                        help="With --gate2-rule sprt, H0's Elo of the paired outcome (default: %(default)s)")
+    parser.add_argument("--gate2-sprt-elo1", type=float, default=two_score.SPRT_ELO1,
+                        help="With --gate2-rule sprt, H1's Elo of the paired outcome (default: %(default)s)")
+    parser.add_argument("--gate2-sprt-alpha", type=float, default=two_score.SPRT_ALPHA,
+                        help="With --gate2-rule sprt, the false promotion rate (default: %(default)s)")
+    parser.add_argument("--gate2-sprt-beta", type=float, default=two_score.SPRT_BETA,
+                        help="With --gate2-rule sprt, the missed promotion rate (default: %(default)s)")
     wave2.add_arguments(parser)
     # Spec v7 hooks: --league/--pace (hivemind.league) and --think-* (hivemind.think) add their own flags.
     modules = hook_modules(sys.argv[1:])
@@ -2450,6 +2507,20 @@ def main():
             parser.error("--gate2-min-pairs is more pairs than --gate2-games plays")
         if not (args.gate2_drop_margin >= 0 and args.gate2_poll_s >= 0 and args.gate2_timeout_h > 0):
             parser.error("--gate2-drop-margin and --gate2-poll-s must be non-negative, --gate2-timeout-h positive")
+        stray = [f"--{name.replace('_', '-')}" for rule, names in GATE2_RULE_KNOBS.items() if rule != args.gate2_rule
+                 for name in names if getattr(args, name) != parser.get_default(name)]
+        if stray:
+            parser.error(f"{', '.join(stray)} need the --gate2-rule they belong to")
+        if args.gate2_rule == "equal_first":
+            if getattr(args, "exploit", None):
+                parser.error("--gate2-rule equal_first does not go with --exploit (its gate decides on one arm)")
+            if not (-1 <= args.gate2_min_gain <= 1 and 0 <= args.gate2_promote_z <= 5):
+                parser.error("--gate2-min-gain must be in [-1, 1], --gate2-promote-z in [0, 5]")
+        if args.gate2_rule == "sprt":
+            if not args.gate2_sprt_elo1 > args.gate2_sprt_elo0:
+                parser.error("--gate2-sprt-elo1 must be above --gate2-sprt-elo0")
+            if not (0 < args.gate2_sprt_alpha < 0.5 and 0 < args.gate2_sprt_beta < 0.5):
+                parser.error("--gate2-sprt-alpha and --gate2-sprt-beta must be in (0, 0.5)")
         script = gate2_script(args.gate2_script)
         if script is None:
             parser.error(f"--gate2: no matches script at "

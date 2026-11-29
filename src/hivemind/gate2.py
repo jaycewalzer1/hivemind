@@ -9,11 +9,15 @@ candidate's and the incumbent's pair scores, SE = sd(x - y) / sqrt(n).
 
   drop(arm)      d < -margin and d + 1.645 SE < 0 (one-sided 95%: clearly worse by more than noise-level margin)
   complete(arm)  at least min_pairs shared pairs
-  promote        both arms complete, neither drops, and d_equal + d_free >= 0
+  promote        both arms complete, neither drops, and d_equal + d_free >= 0           (rule sum, the default)
+
+The sum lets the free arm (time management) carry a candidate whose equal-pace score fell (league1 it2: equal d
+-0.015 SE 0.031, free d +0.019 SE 0.009, sum +0.004: promoted). Two opt-in rules (rl-loop --gate2-rule, decide
+--rule) decide on the equal arm and let the free arm only block; see decide.
 
 Standard library only. Command line:
   python -m hivemind.gate2 wave2-json [rl-loop wave 2 flags]   the contender's engine options (wave2.json)
-  python -m hivemind.gate2 decide CAND_DIR INC_DIR              the decision as JSON"""
+  python -m hivemind.gate2 decide CAND_DIR INC_DIR [--rule R]   the decision as JSON"""
 
 import argparse
 import json
@@ -25,6 +29,21 @@ ARMS = ("equal", "free")
 DROP_MARGIN = 0.02
 MIN_PAIRS = 150
 Z_ONE_SIDED = 1.645
+# The promotion rules (decide); sum is spec v7's and the default.
+RULES = ("sum", "equal_first", "sprt")
+EQUAL_ARM, FREE_ARM = "equal", "free"
+DEFAULT_MIN_GAIN = 0.0
+DEFAULT_PROMOTE_Z = 0.0
+SPRT_ELO0 = 0.0
+SPRT_ELO1 = 10.0
+SPRT_ALPHA = 0.05
+SPRT_BETA = 0.05
+# fishtest's regularization (LLRcalc.regularize): every outcome of the support counts at least this much, so the
+# constrained maximum-likelihood distributions exist whatever was observed.
+SPRT_EPS = 1e-3
+# The paired outcome z = (1 + x - y) / 2 of a pair played by both networks: pair scores x, y are multiples of 1/4, so z
+# is a multiple of 1/8 in [0, 1] (nine outcomes; fishtest's pentanomial is the five multiples of 1/4).
+PAIRED_SUPPORT = tuple(i / 8 for i in range(9))
 
 
 def read_pairs(net_dir, arm):
@@ -78,11 +97,102 @@ def _fmt(x, spec="+.3f"):
     return "n/a" if x is None else format(x, spec)
 
 
-def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS):
-    """The gate's decision for the candidate's net dir against the incumbent's (spec v7 3.2):
-    {"candidate", "incumbent" (summaries), "arms": {arm: {"pairs", "d", "se", "drop", "complete"}}, "promoted",
-    "reason", "margin", "min_pairs"}."""
-    result = {arm: compare(read_pairs(cand_dir, arm), read_pairs(inc_dir, arm), margin, min_pairs) for arm in arms}
+# ---------------------------------------------------------------- the SPRT (rule sprt)
+
+def logistic(elo):
+    """The expected score of an Elo difference: 1 / (1 + 10^(-elo / 400))."""
+    return 1 / (1 + 10 ** (-elo / 400))
+
+
+def mle(pdf, s):
+    """The maximum-likelihood distribution on pdf's support with expectation s, given the empirical distribution
+    `pdf` [(value, probability)] (fishtest LLRcalc.MLE_expected): p_i / (1 + x (a_i - s)), x the root of
+    sum p_i (a_i - s) / (1 + x (a_i - s)) = 0. That sum falls strictly in x between the poles -1 / (max a - s) and
+    1 / (s - min a), so bisection finds the root to machine precision. Needs min a < s < max a and every p_i > 0."""
+    lo_a = min(a for a, _ in pdf)
+    hi_a = max(a for a, _ in pdf)
+    if not lo_a < s < hi_a:
+        raise ValueError(f"expectation {s} is not inside the support [{lo_a}, {hi_a}]")
+    lo, hi = -1 / (hi_a - s), 1 / (s - lo_a)
+
+    def f(x):
+        return sum(p * (a - s) / (1 + x * (a - s)) for a, p in pdf)
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if mid in (lo, hi):
+            break
+        if f(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    x = (lo + hi) / 2
+    return [(a, p / (1 + x * (a - s))) for a, p in pdf]
+
+
+def llr_pdf(pdf, n, s0, s1):
+    """The generalized log-likelihood ratio of expectation s1 against s0 for n observations with the empirical
+    distribution `pdf`: n sum_i p_i log(p1_i / p0_i), p0 and p1 the mle distributions (fishtest LLRcalc.LLR_jumps
+    summed; no approximation)."""
+    p0, p1 = mle(pdf, s0), mle(pdf, s1)
+    return n * sum(p * math.log(q1 / q0) for (_, p), (_, q0), (_, q1) in zip(pdf, p0, p1))
+
+
+def llr(counts, elo0, elo1, support=PAIRED_SUPPORT, eps=SPRT_EPS):
+    """The LLR of H1 (score logistic(elo1)) against H0 (logistic(elo0)) for `counts` {outcome: count} on `support`,
+    each count raised to at least `eps` (fishtest regularize) and n their regularized sum (as fishtest)."""
+    unknown = set(counts) - set(support)
+    if unknown:
+        raise ValueError(f"outcomes {sorted(unknown)} are not on the support {support}")
+    regular = [max(counts.get(a, 0), eps) for a in support]
+    n = sum(regular)
+    return llr_pdf([(a, c / n) for a, c in zip(support, regular)], n, logistic(elo0), logistic(elo1))
+
+
+def sprt_bounds(alpha=SPRT_ALPHA, beta=SPRT_BETA):
+    """Wald's bounds: (log(beta / (1 - alpha)), log((1 - beta) / alpha))."""
+    return math.log(beta / (1 - alpha)), math.log((1 - beta) / alpha)
+
+
+def paired_counts(diffs):
+    """{z: count} of the paired outcomes z = (1 + d) / 2 of pair differences d (multiples of 1/4: z on 1/8 steps)."""
+    out = {}
+    for d in diffs:
+        z = round((1 + d) / 2 * 8) / 8
+        out[z] = out.get(z, 0) + 1
+    return out
+
+
+def sprt(diffs, elo0=SPRT_ELO0, elo1=SPRT_ELO1, alpha=SPRT_ALPHA, beta=SPRT_BETA):
+    """The SPRT on paired differences (candidate minus incumbent pair score): {"llr", "lower", "upper", "decision"
+    (accept: H1, reject: H0, continue), "elo0", "elo1", "alpha", "beta", "pairs", "counts"}. The elos are of the
+    paired outcome z, E z = 0.5 + d / 2: H1 elo1 10 is d = 2 logistic(10) - 1 = +0.029."""
+    counts = paired_counts(diffs)
+    lower, upper = sprt_bounds(alpha, beta)
+    value = llr(counts, elo0, elo1) if diffs else 0.0
+    decision = "accept" if value >= upper else "reject" if value <= lower else "continue"
+    return {"llr": round(value, 6), "lower": round(lower, 6), "upper": round(upper, 6), "decision": decision,
+            "elo0": elo0, "elo1": elo1, "alpha": alpha, "beta": beta, "pairs": len(diffs),
+            "counts": {format(z, ".3f"): c for z, c in sorted(counts.items())}}
+
+
+# ---------------------------------------------------------------- the decision
+
+def sides(cand_dir, inc_dir, arm):
+    """Who has what of one arm: {"candidate_pairs", "incumbent_pairs", "missing" (networks whose arm is merged with
+    0 pairs: all games errors or every part given up, final; gate2_match.sh never plays it again), "unmerged"
+    (networks without the arm's pairs.tsv yet)}."""
+    out = {"missing": [], "unmerged": []}
+    for role, net_dir in (("candidate", cand_dir), ("incumbent", inc_dir)):
+        pairs = read_pairs(net_dir, arm)
+        out[f"{role}_pairs"] = len(pairs)
+        if not (Path(net_dir) / arm / "pairs.tsv").is_file():
+            out["unmerged"].append(role)
+        elif not pairs:
+            out["missing"].append(role)
+    return out
+
+
+def _decide_sum(result, arms, min_pairs):
     incomplete = [arm for arm in arms if not result[arm]["complete"]]
     drops = [arm for arm in arms if result[arm]["drop"]]
     each = ", ".join(f"{arm} d {_fmt(r['d'])} SE {_fmt(r['se'], '.3f')} over {r['pairs']} pairs"
@@ -98,8 +208,117 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
         total = sum(result[arm]["d"] for arm in arms)
         promoted = total >= 0
         reason = (f"{'promoted' if promoted else 'sum below 0'}: d sum {total:+.3f}; {each}")
-    return {"candidate": summary(cand_dir, arms), "incumbent": summary(inc_dir, arms), "arms": result,
-            "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs}
+    return promoted, reason
+
+
+def _no_pairs(arm, r):
+    """Why an arm with a network short of pairs cannot be compared, or None."""
+    if r["missing"]:
+        return (f"missing: {' and '.join(r['missing'])} {arm} merged with 0 pairs (final: gate2_match.sh does not "
+                f"play a merged arm again; move <net>/{arm} aside to replay it)")
+    if r["unmerged"]:
+        return f"incomplete: {' and '.join(r['unmerged'])} {arm} not merged"
+    return None
+
+
+def _free_blocks(result):
+    """The free arm under equal_first and sprt: (blocking reason or None, note or None). It can only block: when it
+    drops, when it is not merged, or when the candidate's own free arm has no pairs (a candidate that cannot play
+    its time policy). The incumbent's alone having 0 pairs (NEW-2: a cached incumbent arm merged with 0 pairs made
+    every later candidate "incomplete") is reported and does not block, since this arm never carries."""
+    r = result.get(FREE_ARM)
+    if r is None:
+        return None, None
+    if r["unmerged"]:
+        return _no_pairs(FREE_ARM, r), None
+    if "candidate" in r["missing"]:
+        return _no_pairs(FREE_ARM, r), None
+    if r["missing"]:
+        return None, "free not compared (incumbent merged with 0 pairs; the free arm only blocks)"
+    if r["drop"]:
+        return "drop in free", None
+    if not r["complete"]:
+        return None, f"free short ({r['pairs']} of the pairs; no drop)"
+    return None, None
+
+
+def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS, rule="sum",
+           min_gain=DEFAULT_MIN_GAIN, promote_z=DEFAULT_PROMOTE_Z, elo0=SPRT_ELO0, elo1=SPRT_ELO1,
+           alpha=SPRT_ALPHA, beta=SPRT_BETA):
+    """The gate's decision for the candidate's net dir against the incumbent's:
+    {"candidate", "incumbent" (summaries), "arms": {arm: {"pairs", "d", "se", "drop", "complete"}}, "promoted",
+    "reason", "margin", "min_pairs"}, and for a rule other than sum also "rule" (its name, settings and numbers),
+    with each arm's entry extended by sides() (the pairs each network has; "missing", "unmerged").
+
+    sum (default, spec v7 3.2, bit for bit as before): both arms complete, neither drops, d_equal + d_free >= 0.
+      An arm with fewer than min_pairs shared pairs is "incomplete", whichever network lacks them.
+
+    equal_first: equal pace decides, time management may only block.
+      equal   merged with pairs on both sides, complete, no drop (the v7 test: d < -margin and d + 1.645 SE < 0),
+              and a gain: d - z SE >= min_gain (z = promote_z; the defaults 0 and 0 read d >= 0). The drop test
+              alone would let d = -0.019 through; the gain test is what refuses league1 it2 (equal d -0.015).
+      free    blocks if it drops (any number of shared pairs), is not merged, or the candidate's own free arm has 0
+              pairs; never adds to the equal arm's d.
+
+    sprt: Wald's sequential test on the equal arm's paired results, the GSPRT of fishtest (Stockfish) with exact
+      constrained maximum-likelihood LLR (llr): each pair both networks finished is one observation
+      z = (1 + x - y) / 2 on nine outcomes (multiples of 1/8; fishtest's pentanomial is this over one engine's pairs),
+      H0 E z = logistic(elo0), H1 E z = logistic(elo1), bounds log(beta / (1 - alpha)) and log((1 - beta) / alpha).
+      accept (LLR >= upper) promotes unless the free arm blocks (as equal_first); reject and continue do not: the
+      gate plays a fixed number of games, so a test still undecided at the end is not a promotion. min_pairs does
+      not apply to this rule (the test's error rates hold at any stopping point); margin is reported only.
+
+    Under equal_first and sprt an arm whose network has no pairs is named, never scored: the equal arm then cannot
+    promote ("missing: incumbent equal merged with 0 pairs ..."), the free arm as in equal_first (NEW-2)."""
+    if rule not in RULES:
+        raise ValueError(f"unknown gate rule {rule!r} (one of {', '.join(RULES)})")
+    result = {arm: compare(read_pairs(cand_dir, arm), read_pairs(inc_dir, arm), margin, min_pairs) for arm in arms}
+    out = {"candidate": summary(cand_dir, arms), "incumbent": summary(inc_dir, arms), "arms": result}
+    if rule == "sum":
+        promoted, reason = _decide_sum(result, arms, min_pairs)
+        return {**out, "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs}
+    if EQUAL_ARM not in arms:
+        raise ValueError(f"gate rule {rule} decides on the {EQUAL_ARM} arm: it must be one of the arms")
+    for arm in arms:
+        result[arm].update(sides(cand_dir, inc_dir, arm))
+    equal = result[EQUAL_ARM]
+    each = ", ".join(f"{arm} d {_fmt(r['d'])} SE {_fmt(r['se'], '.3f')} over {r['pairs']} pairs"
+                     + (f" (no pairs: {' and '.join(r['missing'])})" if r["missing"] else "")
+                     for arm, r in result.items())
+    blocked, note = _free_blocks(result)
+    if rule == "equal_first":
+        d, se = equal["d"], equal["se"]
+        d_low = None if d is None else (d if not promote_z else (None if se is None else d - promote_z * se))
+        detail = {"name": rule, "min_gain": min_gain, "promote_z": promote_z,
+                  "equal_d_low": None if d_low is None else round(d_low, 6),
+                  "equal_gain": d_low is not None and d_low >= min_gain}
+        why = _no_pairs(EQUAL_ARM, equal)
+        if why is None and not equal["complete"]:
+            why = f"incomplete: equal {equal['pairs']} of {min_pairs} pairs"
+        if why is None and equal["drop"]:
+            why = "drop in equal"
+        if why is None and not detail["equal_gain"]:
+            why = f"no equal gain (d - {promote_z:g} SE {_fmt(d_low)} below {min_gain:g})"
+        head = f"equal d - {promote_z:g} SE {_fmt(d_low)} (>= {min_gain:g})"
+    else:
+        cand, inc = read_pairs(cand_dir, EQUAL_ARM), read_pairs(inc_dir, EQUAL_ARM)
+        diffs = [cand[k] - inc[k] for k in sorted(set(cand) & set(inc))]
+        test = sprt(diffs, elo0, elo1, alpha, beta)
+        detail = {"name": rule, **test}
+        why = _no_pairs(EQUAL_ARM, equal)
+        if why is None and not diffs:
+            why = "incomplete: equal 0 shared pairs"
+        if why is None and test["decision"] != "accept":
+            why = (f"SPRT {test['decision']}" + (" (undecided at the gate's last game)"
+                                                if test["decision"] == "continue" else " (H0)"))
+        head = (f"equal SPRT [{elo0:g}, {elo1:g}] LLR {test['llr']:+.3f} in ({test['lower']:+.3f}, "
+                f"{test['upper']:+.3f}): {test['decision']}")
+    if why is None and blocked:
+        why = blocked
+    promoted = why is None
+    detail["free"] = blocked or note or ("compared" if FREE_ARM in result else "not played")
+    reason = f"{why or 'promoted'} [{rule}]: {head}; {each}" + (f"; {note}" if note and promoted else "")
+    return {**out, "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs, "rule": detail}
 
 
 def wave2_json(argv):
@@ -132,8 +351,21 @@ def main(argv=None):
     d.add_argument("incumbent", type=Path)
     d.add_argument("--margin", type=float, default=DROP_MARGIN)
     d.add_argument("--min-pairs", type=int, default=MIN_PAIRS)
+    d.add_argument("--rule", choices=RULES, default="sum", help="the promotion rule (default: %(default)s)")
+    d.add_argument("--min-gain", type=float, default=DEFAULT_MIN_GAIN, help="equal_first: the least equal gain")
+    d.add_argument("--promote-z", type=float, default=DEFAULT_PROMOTE_Z, help="equal_first: z of d - z SE")
+    d.add_argument("--elo0", type=float, default=SPRT_ELO0, help="sprt: H0's Elo of the paired outcome")
+    d.add_argument("--elo1", type=float, default=SPRT_ELO1, help="sprt: H1's Elo of the paired outcome")
+    d.add_argument("--alpha", type=float, default=SPRT_ALPHA, help="sprt: false promotion rate")
+    d.add_argument("--beta", type=float, default=SPRT_BETA, help="sprt: missed promotion rate")
     args = parser.parse_args(argv)
-    print(json.dumps(decide(args.candidate, args.incumbent, args.margin, args.min_pairs), indent=1))
+    if args.rule == "sum":
+        decision = decide(args.candidate, args.incumbent, args.margin, args.min_pairs)
+    else:
+        decision = decide(args.candidate, args.incumbent, args.margin, args.min_pairs, rule=args.rule,
+                          min_gain=args.min_gain, promote_z=args.promote_z, elo0=args.elo0, elo1=args.elo1,
+                          alpha=args.alpha, beta=args.beta)
+    print(json.dumps(decision, indent=1))
     return 0
 
 
