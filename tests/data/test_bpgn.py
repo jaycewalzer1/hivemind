@@ -407,3 +407,97 @@ def test_the_hivemind_cli_dispatches_bpgn(tmp_path, capsys):
     path.write_text(SAMPLE, encoding="latin-1")
     assert cli_main(["bpgn", "check", str(path)]) == 0
     assert json.loads(capsys.readouterr().out)["accepted"] == 1
+
+
+# ---- distill-train --human-data ---------------------------------------------
+
+FORK = PROJECT_ROOT
+
+
+@pytest.fixture(scope="module")
+def base_train(tmp_path_factory):
+    """distill/train.py before the --human-data hook (the parent of the commit
+    that added it, or HEAD while it is uncommitted), as a module."""
+    import importlib.util
+
+    try:
+        sha = subprocess.run(["git", "log", "-1", "--format=%H", "--grep", "distill-train --human-data", "--",
+                              "src/hivemind/distill/train.py"], cwd=FORK, capture_output=True, text=True,
+                             check=True).stdout.strip()
+        source = subprocess.run(["git", "show", f"{sha + '^' if sha else 'HEAD'}:src/hivemind/distill/train.py"],
+                                cwd=FORK, capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("the fork's git history is not available")
+    path = tmp_path_factory.mktemp("base") / "base_train.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location("base_train", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _chunks(tmp_path):
+    _, _, records, _ = records_of(SAMPLE)
+    _, _, more, _ = records_of(make_game(SCHOLAR, "1-0", "ba checkmated"))
+    (tmp_path / "search").mkdir()
+    (tmp_path / "human").mkdir()
+    bpgn.write_chunk(tmp_path / "search" / "a.dst", records)
+    bpgn.write_chunk(tmp_path / "search" / "b.dst", records[:20] + more)
+    bpgn.write_chunk(tmp_path / "human" / "human_0.dst", more + records)
+    return tmp_path / "search", tmp_path / "human"
+
+
+def _common(search, tmp_path):
+    return ["--search-data", str(search / "a.dst"), "--search-val", str(search / "b.dst"),
+            "--search-fraction", "1", "--size", "twin-s", "--batch-size", "16", "--steps", "3",
+            "--eval-every", "3", "--eval-batch-size", "32", "--train-probe", "0", "--no-compile",
+            "--seed", "5", "--export", "last"]
+
+
+def test_without_human_data_a_training_run_is_bit_identical(base_train, tmp_path, monkeypatch):
+    from hivemind.distill import train
+
+    search, _ = _chunks(tmp_path)
+    runs = {"base": (base_train, []), "new": (train, []), "new0": (train, ["--human-weight", "0"])}
+    for name, (module, flags) in runs.items():
+        monkeypatch.setattr(module, "export", lambda *args, **kwargs: None)
+        monkeypatch.setattr("sys.argv", ["distill-train", *_common(search, tmp_path), *flags,
+                                         "--out", str(tmp_path / name)])
+        module.main()
+    reference = torch.load(tmp_path / "base" / "last.pt", map_location="cpu", weights_only=True)["model"]
+    strip = lambda name: [{k: v for k, v in h.items() if k != "seconds"}
+                          for h in json.loads((tmp_path / name / "history.json").read_text())]
+    for name in ("new", "new0"):
+        state = torch.load(tmp_path / name / "last.pt", map_location="cpu", weights_only=True)["model"]
+        assert state.keys() == reference.keys() and all(torch.equal(state[k], reference[k]) for k in state)
+        assert strip(name) == strip("base")
+
+
+def test_human_data_trains_as_its_own_weighted_group(tmp_path, monkeypatch, capsys):
+    from hivemind.architectures.twin_board import get_twin_board_model
+    from hivemind.distill import train
+
+    search, human = _chunks(tmp_path)
+    monkeypatch.setattr(train, "export", lambda *args, **kwargs: None)
+    base = ["distill-train", *_common(search, tmp_path), "--out", str(tmp_path / "out")]
+    for flags in (["--human-data", str(human)], ["--human-weight", "0.5"],
+                  ["--human-data", str(human), "--human-weight", "0.5", "--human-fraction", "0.01"]):
+        monkeypatch.setattr("sys.argv", [*base, *flags])
+        with pytest.raises(SystemExit):
+            train.main()
+    monkeypatch.setattr("sys.argv", [*base, "--human-data", str(human), "--human-weight", "0.5"])
+    train.main()
+    assert "human 1 chunks (52 positions), 2 rows added to each batch, weight 0.5" in capsys.readouterr().out
+    assert (tmp_path / "out" / "last.pt").is_file()
+    # The human group is normalised on its own and weighted; its rows never
+    # count as search rows, and the q blend leaves their outcome alone.
+    chunk = read_chunk(human / "human_0.dst")
+    rows = DistillDataset([chunk], torch.device("cpu"), source=2).batch(torch.arange(8))
+    assert not train.q_blend_rows(rows).any()
+    torch.manual_seed(0)
+    net = get_twin_board_model("twin-s").eval()
+    terms = {name: 1.0 for name in ("policy_a", "policy_b", "wdl", "value", "moves_left")}
+    with_human = {"raw": terms, "search": terms, "human": {k: 0.5 * v for k, v in terms.items()}}
+    total, _, _ = train.losses(net, rows, with_human)
+    flat, _, _ = train.losses(net, rows, {"raw": terms, "search": terms})
+    torch.testing.assert_close(total, 0.5 * flat)
