@@ -6,6 +6,18 @@ The engine's wave 2 options (docs/wave2_training.md has the exact contract):
   --durative-tree      per-seat ready times in the tree (UCI DurativeTree)
   --sit-gate           upstream's hard can_sit = lead > 0 (UCI SitGate);
                        wave 2 plays with it off, so a pass is always legal
+  --sit-plane          lead (upstream's sit right in the network's sit
+                       plane) or always (1: every team may sit, the real
+                       rule; UCI SitPlane)
+  --sitoff-ms          both seats on turn sitting this long ends the game on
+                       the clocks; 0 = never (real rules: only a flag ends
+                       it, so it needs --flag-loss true)
+  --fifty-move-draw    false: no fifty-move draw in the game or the tree
+  --real-rules         rl-loop only: no rule real bughouse lacks: the
+                       durative tree, sit gate off, sit plane always, sit-off
+                       adjudication off, flag loss on, drop-blockable checks
+                       never mate, no fifty-move draw (talisman
+                       docs/real_rules.md)
   --flag-loss          a seat whose clock reaches 0 loses for its team, in
                        the tree and in the game (UCI FlagLoss)
   --instant-transfer   captured pieces usable by the partner at once
@@ -99,6 +111,8 @@ def format_base_mix(mix):
     return ",".join(f"{base}:{weight:g}" for base, weight in mix)
 
 
+SIT_PLANES = ("lead", "always")
+
 # Spec v6: the hybrid's modes this engine builds (probe and priced are specified, not built), and its knobs.
 HYBRID_MODES = ("off", "gate")
 HYBRID_EVENT_LANDS = ("all", "sit", "none")
@@ -111,6 +125,8 @@ HYBRID_KNOBS = ("hybrid_event_lands", *HYBRID_KNOB_RANGES)
 class Options:
     durative_tree: bool = False
     sit_gate: bool = True
+    sit_plane: str = "lead"
+    sitoff_ms: int = 5000
     flag_loss: bool = False
     instant_transfer: bool = True
     mate_race_by_landing: bool = False
@@ -126,6 +142,7 @@ class Options:
     own_pace_below_root: bool = False
     wait_node_acting_eval: bool = False
     blockable_check_not_mate: bool = False
+    fifty_move_draw: bool = True
     hybrid_mode: str = "off"
     hybrid_event_lands: str = "all"
     hybrid_max_wait_ms: int = 1000
@@ -134,6 +151,13 @@ class Options:
     hybrid_pass_prior_permille: int = 150
 
     def __post_init__(self):
+        if self.sit_plane not in SIT_PLANES:
+            raise ValueError(f"sit_plane must be one of {SIT_PLANES}")
+        if self.sitoff_ms < 0:
+            raise ValueError("sitoff_ms must be >= 0")
+        if self.sitoff_ms == 0 and not self.flag_loss:
+            # The engine refuses it too: without adjudication only a flag ends a sit-off.
+            raise ValueError("sitoff_ms 0 needs flag_loss")
         if not 1 <= self.pass_cap_k <= 64:
             raise ValueError("pass_cap_k must be in 1..64")
         if not 0 <= self.team_tree_reuse_tolerance_ms <= 5000:
@@ -205,6 +229,10 @@ class Options:
     def as_dict(self):
         d = {field.name: getattr(self, field.name) for field in fields(self)}
         d["base_mix"] = format_base_mix(self.base_mix)
+        # Real-rules fields only when set, so the markers and wave2.json of older runs read as before.
+        for name in ("sit_plane", "sitoff_ms", "fifty_move_draw"):
+            if d[name] == getattr(STOCK, name):
+                del d[name]
         return d
 
 
@@ -216,10 +244,18 @@ WAVE2 = Options(durative_tree=True, sit_gate=False, flag_loss=True, instant_tran
                 mate_race_by_landing=False, pass_cap_k=8, base_mix=DEFAULT_BASE_MIX,
                 seat_move_times=True)
 
+# Real rules (talisman docs/real_rules.md): nothing real bughouse lacks. Any seat may wait at any time,
+# whatever the clocks say (no sit gate, sit plane 1 for every team), nobody is adjudicated for waiting
+# (sit-off off: the lower clock must move or flag), a clock at 0 loses, a check a dropped piece could block
+# is never mate (FICS, chess.com) and there is no fifty-move draw.
+REAL_RULES = {"durative_tree": True, "sit_gate": False, "sit_plane": "always", "sitoff_ms": 0,
+              "flag_loss": True, "blockable_check_not_mate": True, "fifty_move_draw": False}
+
 # The engine flags rl-loop overrides, by Options field.
 BOOLEAN_FIELDS = ("durative_tree", "sit_gate", "flag_loss", "instant_transfer", "mate_race_by_landing",
                   "seat_move_times", "team_tree_reuse", "joint_plans", "plan_carry",
-                  "own_pace_below_root", "wait_node_acting_eval", "blockable_check_not_mate")
+                  "own_pace_below_root", "wait_node_acting_eval", "blockable_check_not_mate",
+                  "fifty_move_draw")
 # Wave 2c: what --continuity switches on (an explicit switch still overrides it): the three
 # fixes and the diagnosis fixes D1 and D5 (D3 showed no gain and stays out).
 CONTINUITY_FIELDS = ("team_tree_reuse", "joint_plans", "plan_carry", "own_pace_below_root",
@@ -231,6 +267,8 @@ def from_args(args):
     wave 2 preset with --wave2, else stock, then each explicit override."""
     base = WAVE2 if getattr(args, "wave2", False) else STOCK
     changes = {}
+    if getattr(args, "real_rules", False):
+        changes.update(REAL_RULES)
     if getattr(args, "continuity", False):
         changes.update({name: True for name in CONTINUITY_FIELDS})
     for name in BOOLEAN_FIELDS:
@@ -239,6 +277,10 @@ def from_args(args):
             changes[name] = value == "true"
     if getattr(args, "pass_cap_k", None) is not None:
         changes["pass_cap_k"] = args.pass_cap_k
+    if getattr(args, "sit_plane", None) is not None:
+        changes["sit_plane"] = args.sit_plane
+    if getattr(args, "sitoff_ms", None) is not None:
+        changes["sitoff_ms"] = args.sitoff_ms
     if getattr(args, "base_mix", None) is not None:
         changes["base_mix"] = parse_base_mix(args.base_mix)
     if getattr(args, "team_tree_reuse_tolerance_ms", None) is not None:
@@ -266,6 +308,15 @@ def add_arguments(parser):
     for name in BOOLEAN_FIELDS:
         group.add_argument("--" + name.replace("_", "-"), choices=("true", "false"), default=None)
     group.add_argument("--pass-cap-k", type=int, default=None)
+    group.add_argument("--sit-plane", choices=SIT_PLANES, default=None,
+                       help="The network's sit plane: lead (upstream's sit right, default) or always")
+    group.add_argument("--sitoff-ms", type=int, default=None,
+                       help="Both seats on turn sitting this long ends the game on the clocks; 0 = never "
+                            "(needs flag loss; default 5000)")
+    group.add_argument("--real-rules", action="store_true",
+                       help="No rule real bughouse lacks: --durative-tree true --sit-gate false "
+                            "--sit-plane always --sitoff-ms 0 --flag-loss true --blockable-check-not-mate true "
+                            "--fifty-move-draw false (an explicit switch overrides it; needs a base mix)")
     group.add_argument("--base-mix", default=None, help="MS:WEIGHT,... or off")
     group.add_argument("--team-tree-reuse-tolerance-ms", type=int, default=None,
                        help="Wave 2c: largest clock difference --team-tree-reuse adopts (default 250)")

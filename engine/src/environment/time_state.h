@@ -310,6 +310,20 @@ public:
     bool sit_gate() const { return sitGate_; }
 
     /**
+     * @brief This state with the network's sit plane at 1 for every team
+     * (UCI SitPlane always) instead of upstream's sit right, lead > 0. Under
+     * real rules any seat may wait whatever the clocks say; the lead and
+     * speed planes still carry the clocks. Only a clocked state takes it: a
+     * legacy flag is a sit right by definition.
+     */
+    TimeState with_sit_plane_always(bool always) const {
+        TimeState next = *this;
+        next.sitPlaneAlways_ = always && clocked_;
+        return next;
+    }
+    bool sit_plane_always() const { return sitPlaneAlways_; }
+
+    /**
      * @brief Spec v6 H3 (HybridMode gate, HybridEventLands): this state
      * with the hybrid's event mark for @p board (0 = A, 1 = B; -1 clears).
      * A triggered search puts it on the depth-1 states below its root: the
@@ -338,6 +352,11 @@ public:
     /** Upstream's sit right, lead > 0, whatever the gate: the network's sit plane. */
     bool lead_sit_right(Stockfish::Color team) const {
         return lead_ms(team) > 0;
+    }
+
+    /** The network's sit plane: lead_sit_right, or always under with_sit_plane_always. */
+    bool sit_plane_right(Stockfish::Color team) const {
+        return sitPlaneAlways_ || lead_sit_right(team);
     }
 
     int32_t lead_ms(Stockfish::Color team) const {
@@ -917,7 +936,8 @@ public:
             || l.outcome != Outcome::NONE || d.side != l.side
             || d.flagLoss != l.flagLoss || d.instantTransfer != l.instantTransfer
             || d.mateRaceByLanding != l.mateRaceByLanding || d.passCapK != l.passCapK
-            || d.wide != l.wide || sitGate_ != live.sitGate_) {
+            || d.wide != l.wide || sitGate_ != live.sitGate_
+            || sitPlaneAlways_ != live.sitPlaneAlways_) {
             return false;
         }
         for (int board = 0; board < 2; ++board) {
@@ -944,6 +964,9 @@ public:
         }
         if (!sitGate_) {
             key ^= 0x5349544f4646ULL * 0xd6e8feb86659fd93ULL;
+        }
+        if (sitPlaneAlways_) {
+            key ^= 0x534954504c414e45ULL * 0xc2b2ae3d27d4eb4fULL;
         }
         if (hybridEvent_ != 0) {
             // Spec v6: a depth-1 state of a triggered hybrid search, whose
@@ -1242,5 +1265,7 @@ private:
     uint8_t hybridEvent_ = 0;
     // Review fix: the mark is the hybrid sit's (with_hybrid_event's belowSit).
     bool hybridBelowSit_ = false;
+    // UCI SitPlane always: the sit plane is 1 for every team (sit_plane_right).
+    bool sitPlaneAlways_ = false;
     Durative durative_;
 };

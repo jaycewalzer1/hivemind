@@ -2202,6 +2202,9 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                 // SitGate off: a pass is always legal, in the game and the tree.
                 time = time.with_sit_gate(false);
             }
+            if (config.clockModel) {
+                time = time.with_sit_plane_always(config.wave2.sitPlaneAlways);
+            }
             const TimeState initialTime = time;
             int winner = -1;
             std::string termination = "macro-ply limit";

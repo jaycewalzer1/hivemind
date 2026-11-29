@@ -54,6 +54,35 @@ def test_flag_loss_needs_seat_clocks():
         wave2.Options(pass_cap_k=0)
 
 
+def test_real_rules_send_no_rule_the_real_game_lacks():
+    parser = argparse.ArgumentParser()
+    wave2.add_arguments(parser)
+    options = wave2.from_args(parser.parse_args(["--real-rules", "--base-mix", "120000:1"]))
+    pairs = dict(zip(options.engine_args()[::2], options.engine_args()[1::2]))
+    assert pairs == {"--durative-tree": "true", "--sit-gate": "false", "--sit-plane": "always",
+                     "--sitoff-ms": "0", "--flag-loss": "true", "--base-mix": "120000:1",
+                     "--blockable-check-not-mate": "true", "--fifty-move-draw": "false"}
+    # Older runs' markers and wave2.json carry none of the new fields.
+    assert not {"sit_plane", "sitoff_ms", "fifty_move_draw"} & set(wave2.WAVE2.as_dict())
+    # Flag loss needs seat clocks, and the hybrid is a v3-tree (gated) mode.
+    with pytest.raises(ValueError):
+        wave2.from_args(parser.parse_args(["--real-rules"]))
+    with pytest.raises(ValueError):
+        wave2.from_args(parser.parse_args(["--real-rules", "--base-mix", "120000:1", "--hybrid"]))
+
+
+def test_sit_plane_and_sitoff_options():
+    assert wave2.Options(sit_plane="always").engine_args() == ["--sit-plane", "always"]
+    with pytest.raises(ValueError):
+        wave2.Options(sit_plane="never")
+    with pytest.raises(ValueError):
+        wave2.Options(sitoff_ms=-1)
+    with pytest.raises(ValueError):
+        wave2.Options(sitoff_ms=0)  # only a flag can end it: needs flag_loss
+    assert wave2.Options(sitoff_ms=0, flag_loss=True, base_mix=((60_000, 1.0),)).engine_args()[:4] == [
+        "--sitoff-ms", "0", "--flag-loss", "true"]
+
+
 @pytest.mark.parametrize("text, mix", [
     ("off", ()), ("", ()), ("60000:0.5, 180000:0.5", ((60_000, 0.5), (180_000, 0.5))),
 ])

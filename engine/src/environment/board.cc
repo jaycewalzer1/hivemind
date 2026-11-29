@@ -184,7 +184,8 @@ bool Board::single_board_terminal_value(float& value) {
 
 // Copy constructor: copies state history and reinitializes positions from the provided board.
 Board::Board(const Board& board)
-    : variant(board.variant), blockableCheckNotMate_(board.blockableCheckNotMate_) {
+    : variant(board.variant), blockableCheckNotMate_(board.blockableCheckNotMate_),
+      fiftyMoveDraw_(board.fiftyMoveDraw_) {
     pos[0] = std::unique_ptr<Stockfish::Position>(new Stockfish::Position);
     pos[1] = std::unique_ptr<Stockfish::Position>(new Stockfish::Position);
 

@@ -77,6 +77,15 @@ class Board {
         bool blockableCheckNotMate_ = false;
 
         /**
+         * @brief Real rules (UCI FiftyMoveDraw false): no draw by the fifty-move
+         * counter, which no bughouse rule set has (talisman docs/real_rules.md).
+         * On (stock) as before. Copies keep the rule.
+         */
+        void set_fifty_move_draw(bool on) { fiftyMoveDraw_ = on; }
+        bool fifty_move_draw() const { return fiftyMoveDraw_; }
+        bool fiftyMoveDraw_ = true;
+
+        /**
         * @brief Generates a hash key for the board.
         * @param teamHasTimeAdvantage Whether the team to move has time advantage (affects sitting rules)
         * @return long unsigned int Combined hash of the positions.
@@ -593,7 +602,7 @@ class Board {
             for (int board_num : {BOARD_A, BOARD_B}) {
                 const int threshold =
                     board_search_plies[board_num] > 0 ? 2 : 3;
-                if (pos[board_num]->rule50_count() < 100
+                if ((!fiftyMoveDraw_ || pos[board_num]->rule50_count() < 100)
                     && repetition_count(board_num) >= threshold) {
                     return true;
                 }
@@ -616,7 +625,7 @@ class Board {
                 return single_board_terminal_value(value) && value == 0.0f;
             }
             // Check 50-move rule using Fairy-Stockfish's built-in detection
-            if (pos[board_num]->rule50_count() >= 100) {
+            if (fiftyMoveDraw_ && pos[board_num]->rule50_count() >= 100) {
                 return true;
             }
             

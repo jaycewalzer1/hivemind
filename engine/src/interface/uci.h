@@ -59,6 +59,9 @@ private:
     bool durativeTree = false;
     // SitGate: upstream's hard can_sit = lead > 0. Off, a pass is always legal.
     bool sitGate = true;
+    // SitPlane: "lead" (upstream's sit right, lead > 0) or "always" (every
+    // team may sit, as under real rules). Only the network's sit plane.
+    bool sitPlaneAlways = false;
     // FlagLoss, InstantTransfer, MateRaceByLanding, PassCapK and the three
     // per-seat strings; RootMoveTimeMs is filled in from rootMoveTimeMs.
     // Wave 2c, fix 2: JointPlans and JointPlanFreePermille live here too, and

@@ -30,6 +30,8 @@
 struct Wave2GameOptions {
     bool durativeTree = false;
     bool sitGate = true;
+    // UCI SitPlane always: the network's sit plane says every team may sit.
+    bool sitPlaneAlways = false;
     bool flagLoss = false;
     bool instantTransfer = true;
     bool mateRaceByLanding = false;
@@ -46,7 +48,8 @@ struct Wave2GameOptions {
     int32_t lagMaxMs = 150;
     double paceJitter = 0.25;
     // Both seats on turn sitting this long at once ends the game: the lower
-    // clock loses, equal clocks draw (arena sitoff_ms).
+    // clock loses, equal clocks draw (arena sitoff_ms). 0: never adjudicated,
+    // the game runs until someone moves or flags (real rules).
     int32_t sitoffMs = 5000;
     // Weight of the newest landing in each seat's observed pace (SeatPaceMs).
     double paceEmaAlpha = 0.3;
@@ -76,6 +79,9 @@ struct Wave2GameOptions {
     bool ownPaceBelowRoot = false;
     bool waitNodeActingEval = false;
     bool blockableCheckNotMate = false;
+    // Real rules: false drops the fifty-move draw from the game and every
+    // search (UCI FiftyMoveDraw); true (stock) keeps it.
+    bool fiftyMoveDraw = true;
     // Spec v6, the hybrid (UCI HybridMode and knobs; --hybrid-mode,
     // --hybrid, --hybrid-event-lands, --hybrid-max-wait-ms,
     // --hybrid-min-clock-ms, --hybrid-margin-permille,
@@ -92,7 +98,7 @@ struct Wave2GameOptions {
      * rule, not a clock option: alone it does not count either.
      */
     bool changes_search() const {
-        return durativeTree || !sitGate || flagLoss || !instantTransfer
+        return durativeTree || !sitGate || sitPlaneAlways || flagLoss || !instantTransfer
             || mateRaceByLanding || passCapK != 8 || teamTreeReuse || jointPlans
             || planCarry || ownPaceBelowRoot || waitNodeActingEval
             || hybrid.mode != HybridMode::OFF;
@@ -101,6 +107,7 @@ struct Wave2GameOptions {
     /** D5: the game's board (and so every search's copy) plays the arena's mate rule. */
     void apply_board_rules(Board& board) const {
         board.set_blockable_check_not_mate(blockableCheckNotMate);
+        board.set_fifty_move_draw(fiftyMoveDraw);
     }
 
     void validate() const {
@@ -175,9 +182,13 @@ struct Wave2GameOptions {
                 throw std::invalid_argument("--base-mix entries need base >= 1 ms and weight > 0");
             }
         }
-        if (minMoveMs < 1 || lagMaxMs < 0 || paceJitter < 0.0 || sitoffMs < 1
+        if (minMoveMs < 1 || lagMaxMs < 0 || paceJitter < 0.0 || sitoffMs < 0
             || !(paceEmaAlpha > 0.0 && paceEmaAlpha <= 1.0)) {
             throw std::invalid_argument("invalid seat-clock timing options");
+        }
+        if (sitoffMs == 0 && !flagLoss) {
+            // Without adjudication only a flag ends a sit-off.
+            throw std::invalid_argument("--sitoff-ms 0 needs --flag-loss true");
         }
     }
 
@@ -226,6 +237,12 @@ inline bool parse_wave2_option(const std::string& option, const std::string& val
     };
     if (option == "--durative-tree") options.durativeTree = boolean();
     else if (option == "--sit-gate") options.sitGate = boolean();
+    else if (option == "--sit-plane") {
+        if (value != "lead" && value != "always") {
+            throw std::invalid_argument("--sit-plane expects lead or always, got: " + value);
+        }
+        options.sitPlaneAlways = value == "always";
+    }
     else if (option == "--flag-loss") options.flagLoss = boolean();
     else if (option == "--instant-transfer") options.instantTransfer = boolean();
     else if (option == "--mate-race-by-landing") options.mateRaceByLanding = boolean();
@@ -246,6 +263,7 @@ inline bool parse_wave2_option(const std::string& option, const std::string& val
     else if (option == "--own-pace-below-root") options.ownPaceBelowRoot = boolean();
     else if (option == "--wait-node-acting-eval") options.waitNodeActingEval = boolean();
     else if (option == "--blockable-check-not-mate") options.blockableCheckNotMate = boolean();
+    else if (option == "--fifty-move-draw") options.fiftyMoveDraw = boolean();
     else if (option == "--hybrid-mode") {
         if (!parse_hybrid_mode(value, options.hybrid.mode)) {
             throw std::invalid_argument("--hybrid-mode expects off/gate/probe/priced, got: " + value);
@@ -386,7 +404,7 @@ public:
         int64_t when = std::min(eventAt_[seatA], eventAt_[seatB]);
         // Sit-off: both seats on turn sitting, across the teams.
         int64_t sitoffAt = std::numeric_limits<int64_t>::max();
-        if (sitting_[seatA] && sitting_[seatB]
+        if (options_.sitoffMs > 0 && sitting_[seatA] && sitting_[seatB]
             && TimeState::team_of_seat(seatA) != TimeState::team_of_seat(seatB)) {
             sitoffAt = std::max(sittingSince_[seatA], sittingSince_[seatB]) + options_.sitoffMs;
         }
@@ -647,7 +665,8 @@ public:
         const int32_t teamPace = static_cast<int32_t>(paceSum[team] / 2);
         const int32_t otherPace = static_cast<int32_t>(paceSum[~team] / 2);
         const int32_t lead = white_lead_ms() * (team == Stockfish::WHITE ? 1 : -1);
-        return TimeState::clocked(team, lead, teamPace, otherPace, decision_budget(deciding));
+        return TimeState::clocked(team, lead, teamPace, otherPace, decision_budget(deciding))
+            .with_sit_plane_always(options_.sitPlaneAlways);
     }
 
     /** The search's budget: the largest planned cost of the seats deciding now. */

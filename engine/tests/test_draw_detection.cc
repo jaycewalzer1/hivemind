@@ -119,6 +119,18 @@ TEST_F(DrawDetectionTest, FiftyMoveRule) {
     EXPECT_TRUE(board.is_draw(BOARD_A)) << "Should be draw by fifty-move rule at 100 half-moves";
 }
 
+TEST_F(DrawDetectionTest, FiftyMoveDrawOffIsNoDraw) {
+    // Real rules: no bughouse rule set has a fifty-move draw.
+    Board board;
+    board.set_fifty_move_draw(false);
+    board.set_fen(BOARD_A, "4k3/8/8/8/8/8/8/4K3 w - - 99 100");
+    auto moves = board.legal_moves(BOARD_A);
+    ASSERT_GT(moves.size(), 0);
+    board.push_move(BOARD_A, moves[0]);
+    EXPECT_FALSE(board.is_draw(BOARD_A)) << "No fifty-move draw with FiftyMoveDraw false";
+    EXPECT_FALSE(board.is_draw(std::array<int, 2>{1, 0}));
+}
+
 TEST_F(DrawDetectionTest, DrawNotInsufficientMaterialBughouse) {
     Board board;
     

@@ -247,8 +247,8 @@ void board_to_planes_impl(Board& board, T* inputPlanes, Stockfish::Color teamSid
                           const TimeState& time) {
     // The sit plane is upstream's sit right (lead > 0), which is what the
     // network was trained on, also when SitGate is off and the tree lets
-    // every team pass.
-    const bool hasTimeAdvantage = time.lead_sit_right(teamSide);
+    // every team pass; 1 for every team under SitPlane always.
+    const bool hasTimeAdvantage = time.sit_plane_right(teamSide);
     const float leadPlane = board.is_single_board()
         ? 0.0f : clock_lead_plane_value(time, teamSide);
     const float speedPlane = board.is_single_board()

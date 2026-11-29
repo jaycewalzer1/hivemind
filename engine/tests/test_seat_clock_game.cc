@@ -351,6 +351,50 @@ TEST(SeatClockGame, BothSeatsSittingIsAdjudicatedOnTheClocks) {
     EXPECT_EQ(event.loser, -1);
 }
 
+TEST(SeatClockGame, SitoffZeroLetsBothSeatsSitUntilAFlag) {
+    // Real rules: nobody is adjudicated for waiting; the lower clock flags.
+    Wave2GameOptions options = exact(wave2_options());
+    options.sitoffMs = 0;
+    options.flagLoss = true;
+    options.validate();
+    SeatClockGame::Start start = fixed_start(3000, {300, 200, 500, 400});
+    start.clocksMs[BW] = 2000;
+    SeatClockGame game(options, start);
+    Sides sides{WHITE, WHITE};
+    SeatClockGame::Event event;
+    for (int step = 0; step < 10000; ++step) {
+        event = game.next(sides);
+        if (event.type != SeatClockGame::EventType::DECIDE) {
+            break;
+        }
+        for (int seat = 0; seat < 4; ++seat) {
+            if (event.seats[seat]) {
+                game.commit_pass(seat, sides);
+            }
+        }
+    }
+    ASSERT_EQ(event.type, SeatClockGame::EventType::FLAG);
+    EXPECT_EQ(event.loser, static_cast<int>(BLACK));  // Bw's clock runs out first
+    EXPECT_EQ(event.timeMs, 2000);
+
+    Wave2GameOptions noFlag = options;
+    noFlag.flagLoss = false;
+    EXPECT_THROW(noFlag.validate(), std::invalid_argument);
+}
+
+TEST(SeatClockGame, FiftyMoveDrawOptionReachesTheBoardAndItsCopies) {
+    Wave2GameOptions options = exact(wave2_options());
+    Board board;
+    options.apply_board_rules(board);
+    EXPECT_TRUE(board.fifty_move_draw());
+    std::string value = "false";
+    ASSERT_TRUE(parse_wave2_option("--fifty-move-draw", value, options));
+    options.apply_board_rules(board);
+    EXPECT_FALSE(board.fifty_move_draw());
+    const Board copy(board);
+    EXPECT_FALSE(copy.fifty_move_draw());
+}
+
 TEST(SeatClockGame, LandingTiesGoToTheOpponentOfTheLastCapturer) {
     const Wave2GameOptions options = exact(wave2_options());
     // Every seat 300 ms: after the opening decisions, Aw and Bw land together.

@@ -733,6 +733,11 @@ void UCI::setoption(std::istringstream& is) {
                 std::cout << "info string Hybrid acts only with DurativeTree false" << std::endl;
             }
         }
+    } else if (name == "SitPlane") {
+        if (value == "lead" || value == "always") {
+            sitPlaneAlways = value == "always";
+            std::cout << "info string SitPlane set to " << value << std::endl;
+        }
     } else if (name == "TeamTreeReuse") {
         if (value == "true" || value == "false") {
             teamTreeReuse = value == "true";
@@ -780,6 +785,12 @@ void UCI::setoption(std::istringstream& is) {
         if (value == "true" || value == "false") {
             board.set_blockable_check_not_mate(value == "true");
             std::cout << "info string BlockableCheckNotMate set to " << value << std::endl;
+        }
+    } else if (name == "FiftyMoveDraw") {
+        // Real rules: false, no draw by the fifty-move counter.
+        if (value == "true" || value == "false") {
+            board.set_fifty_move_draw(value == "true");
+            std::cout << "info string FiftyMoveDraw set to " << value << std::endl;
         }
     } else if (name == "Continuity") {
         // Preset: the three switches together, with the diagnosis fixes D1
@@ -930,7 +941,8 @@ std::optional<TimeState> UCI::current_clock() const {
         return std::nullopt;
     }
     const TimeState v3 = TimeState::clocked(
-        teamSide, timeLeadMs, teamMoveTimeMs, opponentMoveTimeMs, rootMoveTimeMs);
+        teamSide, timeLeadMs, teamMoveTimeMs, opponentMoveTimeMs, rootMoveTimeMs)
+        .with_sit_plane_always(sitPlaneAlways);
     if (sitGate && !durativeTree) {
         return v3;
     }
@@ -953,7 +965,8 @@ std::optional<TimeState> UCI::current_hybrid_clock() const {
         return std::nullopt;
     }
     const TimeState v3 = TimeState::clocked(
-        teamSide, timeLeadMs, teamMoveTimeMs, opponentMoveTimeMs, rootMoveTimeMs);
+        teamSide, timeLeadMs, teamMoveTimeMs, opponentMoveTimeMs, rootMoveTimeMs)
+        .with_sit_plane_always(sitPlaneAlways);
     DurativeConfig config = durativeConfig;
     config.rootMoveTimeMs = rootMoveTimeMs;
     config.wideInputs = networkWide;
@@ -1059,6 +1072,7 @@ void UCI::send_uci_response() {
     // Wave 2 (docs/wave2_engine.md); every default is stock v3.0.3.
     cout << "option name DurativeTree type check default false" << endl;
     cout << "option name SitGate type check default true" << endl;
+    cout << "option name SitPlane type combo default lead var lead var always" << endl;
     cout << "option name FlagLoss type check default false" << endl;
     cout << "option name InstantTransfer type check default true" << endl;
     cout << "option name MateRaceByLanding type check default false" << endl;
@@ -1080,6 +1094,7 @@ void UCI::send_uci_response() {
     cout << "option name OwnPaceBelowRoot type check default false" << endl;
     cout << "option name WaitNodeActingEval type check default false" << endl;
     cout << "option name BlockableCheckNotMate type check default false" << endl;
+    cout << "option name FiftyMoveDraw type check default true" << endl;
     // Spec v6, the hybrid (docs/custom_engine_spec_v6_hybrid.md); off by default.
     cout << "option name HybridMode type combo default off var off var gate" << endl;
     cout << "option name Hybrid type check default false" << endl;

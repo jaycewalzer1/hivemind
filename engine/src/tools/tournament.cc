@@ -1056,6 +1056,9 @@ int run_tournament(
         if (config.clockModel && !seatGame && !config.wave2.sitGate) {
             time = time.with_sit_gate(false);
         }
+        if (config.clockModel && !seatGame) {
+            time = time.with_sit_plane_always(config.wave2.sitPlaneAlways);
+        }
         const Stockfish::Color initialTeam = team;
         const TimeState initialTime = time;
         const std::string initialDualFen =

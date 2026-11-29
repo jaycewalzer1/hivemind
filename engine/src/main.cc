@@ -153,7 +153,7 @@ void printUsage(const char* progName) {
     cout << "    --level-start-fraction <x> --start-lead-min-ms <ms> --start-lead-max-ms <ms>" << endl;
     cout << "    --move-time-min-ms <ms> --move-time-max-ms <ms> (log-uniform; defaults 0.5, 100-10000, 100-3000)" << endl;
     cout << "    Wave 2 (docs/wave2_training.md; each implies --time-model clock):" << endl;
-    cout << "    --durative-tree <bool> --sit-gate <bool> --flag-loss <bool> --instant-transfer <bool>" << endl;
+    cout << "    --durative-tree <bool> --sit-gate <bool> --sit-plane lead|always --flag-loss <bool> --instant-transfer <bool>" << endl;
     cout << "    --mate-race-by-landing <bool> --pass-cap-k <1..64> (UCI options of every search)" << endl;
     cout << "    --base-mix <ms:w,...> (games on four seat clocks, base drawn per game; the lead" << endl;
     cout << "      options then give time odds) --seat-move-times <bool> (a move time per seat)" << endl;
@@ -178,6 +178,8 @@ void printUsage(const char* progName) {
     cout << "      negated; needs --durative-tree true)" << endl;
     cout << "    --blockable-check-not-mate <bool> (a check a drop could block is never mate, as in the" << endl;
     cout << "      arena; any tree, also the game's own end check)" << endl;
+    cout << "    --fifty-move-draw <bool> (false: no fifty-move draw, in the game or any tree; real rules)" << endl;
+    cout << "    --sitoff-ms 0 (with --flag-loss true): no sit-off adjudication; only a flag ends a sit-off" << endl;
     cout << "    Spec v6, the hybrid (docs/wave2_engine.md \"Wave 2d\"; --durative-tree false, --base-mix):" << endl;
     cout << "    --hybrid-mode off|gate (gate: the v3 root may also sit, when it is behind and on turn on" << endl;
     cout << "      one board, to wait for the thinking opponent on the other; off by default)" << endl;

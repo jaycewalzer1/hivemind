@@ -438,6 +438,35 @@ TEST_F(DurativePlanesTest, Test7_DefaultPlanesMatchV3AndDurativePlanesReadTheClo
     EXPECT_EQ(fromClocks, plain);
 }
 
+TEST_F(DurativePlanesTest, SitPlaneAlwaysSetsOnlyTheSitPlaneForATeamBehind) {
+    // Real rules: any seat may wait. SitPlane always puts 1 in the sit plane
+    // (channel 31 of each board block) for the team behind; every other
+    // plane, the lead and speed planes among them, is unchanged.
+    Board board;
+    constexpr int SIT_CHANNEL = 31;
+    constexpr size_t square = 64;
+    std::vector<float> lead(NB_INPUT_VALUES()), always(NB_INPUT_VALUES());
+    for (int32_t ms : {-3000, 0, 4500}) {
+        const TimeState v3 = TimeState::clocked(WHITE, ms, 300, 200, 500);
+        const TimeState open = v3.with_sit_plane_always(true);
+        ASSERT_TRUE(open.sit_plane_always());
+        board_to_planes(board, lead.data(), WHITE, v3);
+        board_to_planes(board, always.data(), WHITE, open);
+        for (int block = 0; block < 2; ++block) {
+            const size_t sit = (block * NB_INPUT_CHANNELS_PER_BOARD + SIT_CHANNEL) * square;
+            for (size_t i = 0; i < square; ++i) {
+                EXPECT_EQ(lead[sit + i], ms > 0 ? 1.0f : 0.0f);
+                EXPECT_EQ(always[sit + i], 1.0f);
+                lead[sit + i] = always[sit + i];
+            }
+        }
+        EXPECT_EQ(lead, always);
+        EXPECT_NE(v3.exact_key(), open.exact_key());
+    }
+    // A legacy flag keeps its own sit right.
+    EXPECT_FALSE(TimeState::legacy(WHITE, false).with_sit_plane_always(true).sit_plane_always());
+}
+
 // ---- the same rules inside a real search ----------------------------------
 
 #if defined(HIVEMIND_BACKEND_ONNXRUNTIME)
