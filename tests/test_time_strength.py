@@ -366,8 +366,20 @@ def test_the_kl_anchor_is_zero_against_itself_and_masks_like_the_policy(search_b
     assert loss.abs().max() < 1e-5
     assert torch.equal(count, search_batch["policy"][0][2].float() + search_batch["policy"][1][2].float())
     other = tiny(seed=4, **WIDE).eval()
-    per_row, _ = train._loss_rows(model, search_batch, heads=train.Heads(anchor=other))
+    per_row, _ = train._loss_rows(model.train(), search_batch, heads=train.Heads(anchor=other))
     assert per_row["kl_anchor"][0][count > 0].min() > 0
+    # Its gradient is finite (illegal entries are -inf in both policies).
+    per_row["kl_anchor"][0].sum().backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    model.zero_grad()
+    for strength in (True,):
+        policies = [train.non_pass_targets(*policy) for policy in search_batch["policy"]]
+        logits = model(search_batch["planes"])[1]
+        anchor_logits = other(search_batch["planes"])[1]
+        loss, _ = train.kl_anchor_loss(logits, anchor_logits, policies)
+        loss.sum().backward()
+        assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    model.eval()
     # A narrow anchor (it13) on the wide inputs' narrow planes, against its widened copy.
     narrow = tiny()
     widened = tiny(**WIDE)
@@ -426,7 +438,8 @@ def test_time_mode_leaves_the_trunk_bit_identical(tmp_path, monkeypatch):
     for key, value in before.items():  # weights and BatchNorm statistics alike
         assert torch.equal(saved["model"][key], value), key
     assert saved["model"]["wait_head.body.2.weight"].abs().sum() > 0
-    assert "search_wait" in history[-1]
+    assert all(torch.isfinite(value).all() for value in saved["model"].values())
+    assert "search_wait" in history[-1] and math.isfinite(history[-1]["search_wait"])
 
 
 def test_strength_mode_trains_the_trunk_and_not_the_time_heads(tmp_path, monkeypatch):
@@ -440,7 +453,9 @@ def test_strength_mode_trains_the_trunk_and_not_the_time_heads(tmp_path, monkeyp
         if key.startswith(("wait_head.", "think_gain_head.")):
             assert torch.equal(saved["model"][key], before[key]), key
     assert not torch.equal(saved["model"]["stem.body.0.weight"], before["stem.body.0.weight"])
+    assert all(torch.isfinite(value).all() for value in saved["model"].values())
     assert "search_kl_anchor" in history[-1] and "search_wait" not in history[-1]
+    assert all(math.isfinite(v) for v in history[-1].values() if isinstance(v, float))
 
 
 def test_a_default_run_is_bit_identical_to_before(base_train, tmp_path, monkeypatch):

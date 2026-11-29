@@ -139,9 +139,11 @@ def kl_anchor_loss(policy_logits, anchor_logits, policy_targets):
     turn only. Per row: (mean KL over its boards on turn, their number)."""
     losses, valids = [], []
     for logits, anchor, (_, legal, mask) in zip(policy_logits, anchor_logits, policy_targets):
-        log_p = F.log_softmax(logits.float().masked_fill(~legal, float("-inf")), dim=1)
-        log_q = F.log_softmax(anchor.float().masked_fill(~legal, float("-inf")), dim=1)
-        losses.append(torch.where(legal, log_p.exp() * (log_p - log_q), 0.0).sum(1))
+        # Illegal entries are -inf in both: they are set to 0 before the
+        # product, so neither the value nor its gradient sees -inf - -inf.
+        log_p = torch.where(legal, F.log_softmax(logits.float().masked_fill(~legal, float("-inf")), dim=1), 0.0)
+        log_q = torch.where(legal, F.log_softmax(anchor.float().masked_fill(~legal, float("-inf")), dim=1), 0.0)
+        losses.append((legal * log_p.exp() * (log_p - log_q)).sum(1))
         valids.append(mask.float())
     loss, valid = torch.stack(losses, 1), torch.stack(valids, 1)
     count = valid.sum(1)
@@ -210,7 +212,8 @@ def q_blend_rows(batch):
     value = batch["value"]
     source = batch.get("source", torch.zeros_like(value))
     has_policy = batch["policy"][0][2] | batch["policy"][1][2]
-    return ((source > 0) & (batch["wdl"].sum(1) > 0) & has_policy
+    # source 1 (not > 0): --human-data rows (source 2) keep their outcome.
+    return ((source == 1) & (batch["wdl"].sum(1) > 0) & has_policy
             & torch.isfinite(value) & (value.abs() <= 1))
 
 
@@ -267,6 +270,9 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None):
 
 def _source_masks(batch, weights):
     source = batch.get("source", torch.zeros_like(batch["value"]))
+    if "human" in weights:
+        # --human-data: BPGN rows (hivemind.data.bpgn, source 2) are their own group.
+        return (("raw", source == 0), ("search", source == 1), ("human", source == 2))
     if "raw" in weights:
         return (("raw", source == 0), ("search", source > 0))
     return ((None, torch.ones_like(source, dtype=torch.bool)),)
@@ -413,6 +419,14 @@ def main():
     parser.add_argument("--replay-fraction", type=float, default=0.0,
                         help="Share of each batch from --replay-data, taken out of the search share")
     parser.add_argument("--replay-window-chunks", type=int, default=2)
+    parser.add_argument("--human-data", nargs="+", default=[],
+                        help="Human games as HDST chunks (hivemind bpgn convert), a supervised mix-in "
+                             "(strength plan rank 10); needs --human-weight > 0")
+    parser.add_argument("--human-weight", type=float, default=0.0,
+                        help="Loss weight of the --human-data rows (each term normalised within them, "
+                             "times the teacher rows' weight of that term). 0 (default): off")
+    parser.add_argument("--human-fraction", type=float, default=0.125,
+                        help="--human-data rows per batch, as a share of --batch-size, added to it")
     parser.add_argument("--search-policy-weight", type=float, default=1.0)
     parser.add_argument("--search-value-weight", type=float, default=1.0,
                         help="Weight of root-Q value MSE on search rows")
@@ -527,6 +541,15 @@ def main():
                       "moves_left": search_moves_left, "arrivals": args.arrivals_weight,
                       "think_gain": args.think_weight}
     weights = {"raw": raw_weights, "search": search_weights}
+    human_pool = chunk_paths(args.human_data)
+    if bool(human_pool) != (args.human_weight > 0):
+        raise SystemExit("--human-data and --human-weight > 0 go together")
+    human_rows = round(args.batch_size * args.human_fraction) if human_pool else 0
+    if human_pool:
+        if human_rows < 1:
+            raise SystemExit("--human-fraction gives no --human-data rows per batch")
+        weights["human"] = {name: args.human_weight * value for name, value in raw_weights.items()}
+        weights["human"]["think_gain"] = 0.0      # BPGN rows carry no think_gain label
 
     pool = chunk_paths(args.data)
     positions = sum(chunk_positions(path) for path in pool)
@@ -637,8 +660,12 @@ def main():
                              source=1)
                      if replay_rows else None)
 
+    human_stream = (batches(human_pool, min(args.search_window_chunks, len(human_pool)), human_rows, source=2)
+                    if human_rows else None)
+
     def next_batch():
-        parts = [next(stream) for stream in (raw_stream, search_stream, replay_stream) if stream is not None]
+        parts = [next(stream) for stream in (raw_stream, search_stream, replay_stream, human_stream)
+                 if stream is not None]
         batch = parts[0]
         for part in parts[1:]:
             batch = concat_batches(batch, part)
@@ -662,6 +689,9 @@ def main():
     if args.search_q_blend:
         print(f"search q blend {args.search_q_blend}: WDL target of policy-carrying search rows = "
               f"(1 - lambda) outcome + lambda root-Q WDL", flush=True)
+    if human_pool:
+        print(f"human {len(human_pool)} chunks ({sum(chunk_positions(path) for path in human_pool)} positions), "
+              f"{human_rows} rows added to each batch, weight {args.human_weight}", flush=True)
     if replay_pool:
         print(f"replay {len(replay_pool)} chunks "
               f"({sum(chunk_positions(path) for path in replay_pool)} positions), "
