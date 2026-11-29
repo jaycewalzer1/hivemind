@@ -406,3 +406,83 @@ def test_decide_cli_rules(tmp_path):
     test = json.loads(subprocess.run(run + ["--rule", "sprt", "--elo0", "-1", "--elo1", "4", "--alpha", "0.1"],
                                      capture_output=True, text=True, check=True).stdout)
     assert test["rule"]["elo0"] == -1 and test["rule"]["elo1"] == 4 and test["rule"]["alpha"] == 0.1
+
+
+# ---------------------------------------------------------------- time_first (talisman docs/time_strength_runs.md)
+
+def test_time_first_promotes_a_free_gain_and_the_equal_arm_only_blocks(tmp_path):
+    base = [1.0, 0.0] * 100
+    up = [1.0 if i % 2 and i < 10 else s for i, s in enumerate(base)]  # d +0.025
+    inc = write_net(tmp_path / "i", {"equal": table(base), "free": table(base)})
+    good = write_net(tmp_path / "g", {"equal": table(base), "free": table(up)})
+    result = gate2.decide(good, inc, rule="time_first")
+    assert result["promoted"] is True
+    assert result["reason"].startswith("promoted [time_first]: free d - 0 SE +0.025 (>= 0); equal d +0.000 SE "
+                                       "0.000 no drop")
+    rule = result["rule"]
+    assert rule["name"] == "time_first" and rule["free_gain"] is True and rule["equal"] == "no drop"
+    assert rule["free_d_low"] == pytest.approx(0.025) and rule["equal_d"] == 0 and rule["equal_drop"] is False
+    assert "free" not in rule  # the free arm is the judged one here, not a blocker
+    # An equal gain cannot carry a flat free arm under min_gain 0.01 (equal_first would promote it).
+    even = write_net(tmp_path / "e", {"equal": table(up), "free": table(base)})
+    assert gate2.decide(even, inc, rule="equal_first")["promoted"] is True
+    result = gate2.decide(even, inc, rule="time_first", min_gain=0.01)
+    assert result["promoted"] is False and result["reason"].startswith("no free gain (d - 0 SE +0.000 below 0.01)")
+    # An equal drop blocks a free gain.
+    blocked = write_net(tmp_path / "b", {"equal": table([0.0] * 200), "free": table(up)})
+    result = gate2.decide(blocked, inc, rule="time_first")
+    assert result["arms"]["equal"]["drop"] is True and result["rule"]["equal"] == "drop in equal"
+    assert result["promoted"] is False and result["reason"].startswith("drop in equal [time_first]")
+    # A free drop is named before the gain test.
+    worse = write_net(tmp_path / "w", {"equal": table(base), "free": table([0.0] * 200)})
+    assert gate2.decide(worse, inc, rule="time_first")["reason"].startswith("drop in free [time_first]")
+
+
+def test_time_first_needs_both_arms_complete_and_merged(tmp_path):
+    base = [1.0, 0.0] * 100
+    up = table([1.0 if i % 2 and i < 10 else s for i, s in enumerate(base)])
+    inc = write_net(tmp_path / "i", {"equal": table(base), "free": table(base)})
+    short_free = write_net(tmp_path / "sf", {"equal": table(base), "free": table([1.0] * 100)})
+    assert gate2.decide(short_free, inc, rule="time_first")["reason"].startswith(
+        "incomplete: free 100 of 150 pairs [time_first]")
+    short_equal = write_net(tmp_path / "se", {"equal": table(base[:100]), "free": up})
+    result = gate2.decide(short_equal, inc, rule="time_first")
+    assert result["promoted"] is False and result["reason"].startswith("incomplete: equal 100 of 150 pairs")
+    no_equal = write_net(tmp_path / "ne", {"free": up})
+    result = gate2.decide(no_equal, inc, rule="time_first")
+    assert result["promoted"] is False and result["reason"].startswith("incomplete: candidate equal not merged")
+    # An incumbent arm merged with 0 pairs blocks here (both arms must be compared), unlike equal_first's free arm.
+    inc0 = write_net(tmp_path / "i0", {"equal": table(base)})
+    write_empty_arm(inc0, "free")
+    cand = write_net(tmp_path / "c", {"equal": table(base), "free": up})
+    result = gate2.decide(cand, inc0, rule="time_first")
+    assert result["promoted"] is False and result["reason"].startswith("missing: incumbent free merged with 0 pairs")
+    inc1 = write_net(tmp_path / "i1", {"free": table(base)})
+    write_empty_arm(inc1, "equal")
+    result = gate2.decide(cand, inc1, rule="time_first")
+    assert result["promoted"] is False and result["reason"].startswith("missing: incumbent equal merged with 0 pairs")
+    with pytest.raises(ValueError):
+        gate2.decide(cand, inc, rule="time_first", arms=("equal",))
+
+
+def test_time_first_z_and_the_cli(tmp_path):
+    base = [1.0, 0.0] * 100
+    up = write_net(tmp_path / "u", {"equal": table(base),
+                                    "free": table([1.0 if i % 2 and i < 10 else s for i, s in enumerate(base)])})
+    flat = write_net(tmp_path / "f", {"equal": table(base), "free": table(base)})
+    se = gate2.compare(gate2.read_pairs(up, "free"), gate2.read_pairs(flat, "free"))["se"]
+    result = gate2.decide(up, flat, rule="time_first", promote_z=1.645)
+    assert result["rule"]["free_d_low"] == pytest.approx(0.025 - 1.645 * se, abs=1e-6) and result["promoted"]
+    assert gate2.decide(up, flat, rule="time_first", promote_z=3)["promoted"] is False
+    run = [sys.executable, "-m", "hivemind.gate2", "decide", str(up), str(flat), "--rule", "time_first",
+           "--min-gain", "0.01", "--promote-z", "1"]
+    out = json.loads(subprocess.run(run, capture_output=True, text=True, check=True).stdout)
+    assert out["rule"]["name"] == "time_first" and out["rule"]["min_gain"] == 0.01 and out["rule"]["promote_z"] == 1
+    assert out["promoted"] is (0.025 - se >= 0.01)
+
+
+def test_the_other_rules_are_unchanged_by_time_first(tmp_path):
+    cand, inc = league1_it2(tmp_path)
+    assert set(gate2.decide(cand, inc, rule="equal_first")["rule"]) == {
+        "name", "min_gain", "promote_z", "equal_d_low", "equal_gain", "free"}
+    assert "free" in gate2.decide(cand, inc, rule="sprt")["rule"]

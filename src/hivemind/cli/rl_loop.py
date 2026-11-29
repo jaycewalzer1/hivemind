@@ -108,7 +108,9 @@ A failing script is logged and called again at the next poll, never fatal.
 above), equal_first (the equal arm must not drop and must gain, d - z SE >=
 --gate2-min-gain; the free arm only blocks) or sprt (Wald's test on the equal
 arm's paired results, --gate2-sprt-elo0/-elo1/-alpha/-beta; only an accept
-promotes; with --exploit it replaces the target arm's significance test).
+promotes; with --exploit it replaces the target arm's significance test) or
+time_first (the free arm must gain, d - z SE >= --gate2-min-gain, and the
+equal arm must be complete and not drop; the time-only run).
 
 With --league/--pace (hivemind.league) and --think-* (hivemind.think) the loop
 calls those modules' hooks (spec v7 3.5): a league plan frozen in
@@ -341,6 +343,7 @@ V7_DEFAULTS = {"gate2": False, "gate2_script": None, "gate2_games": 400, "gate2_
 GATE2_ARMS = "equal free"
 # --gate2-rule: the knobs of each rule other than sum (none of them is read under sum).
 GATE2_RULE_KNOBS = {"equal_first": ("gate2_min_gain", "gate2_promote_z"),
+                    "time_first": ("gate2_min_gain", "gate2_promote_z"),
                     "sprt": ("gate2_sprt_elo0", "gate2_sprt_elo1", "gate2_sprt_alpha", "gate2_sprt_beta")}
 
 
@@ -2402,11 +2405,14 @@ def main():
     parser.add_argument("--gate2-rule", choices=two_score.RULES, default="sum",
                         help="With --gate2, the promotion rule: sum (d_equal + d_free >= 0, spec v7), equal_first "
                              "(the equal arm decides, the free arm only blocks) or sprt (sequential test on the equal "
-                             "arm's paired results) (default: %(default)s; hivemind.gate2.decide)")
+                             "arm's paired results) or time_first (the free arm decides, the equal arm only "
+                             "blocks) (default: %(default)s; hivemind.gate2.decide)")
     parser.add_argument("--gate2-min-gain", type=float, default=two_score.DEFAULT_MIN_GAIN,
-                        help="With --gate2-rule equal_first, the least equal gain d - z SE (default: %(default)s)")
+                        help="With --gate2-rule equal_first, the least equal gain d - z SE; with time_first, the "
+                             "least free gain (default: %(default)s)")
     parser.add_argument("--gate2-promote-z", type=float, default=two_score.DEFAULT_PROMOTE_Z,
-                        help="With --gate2-rule equal_first, z of d - z SE (default: %(default)s: d alone)")
+                        help="With --gate2-rule equal_first or time_first, z of d - z SE (default: %(default)s: d "
+                             "alone)")
     parser.add_argument("--gate2-sprt-elo0", type=float, default=two_score.SPRT_ELO0,
                         help="With --gate2-rule sprt, H0's Elo of the paired outcome (default: %(default)s)")
     parser.add_argument("--gate2-sprt-elo1", type=float, default=two_score.SPRT_ELO1,
@@ -2525,13 +2531,16 @@ def main():
             # the v3 games adjudicate a mutual sit after 5 s (talisman docs/real_rules.md A8): never under real rules
             parser.error("--real-rules with --gate2 needs --gate2-game-rules real (the gate's games under v3 rules "
                          "would decide the promotions)")
-        stray = [f"--{name.replace('_', '-')}" for rule, names in GATE2_RULE_KNOBS.items() if rule != args.gate2_rule
-                 for name in names if getattr(args, name) != parser.get_default(name)]
+        own = GATE2_RULE_KNOBS.get(args.gate2_rule, ())
+        stray = list(dict.fromkeys(f"--{name.replace('_', '-')}" for rule, names in GATE2_RULE_KNOBS.items()
+                                   if rule != args.gate2_rule for name in names
+                                   if name not in own and getattr(args, name) != parser.get_default(name)))
         if stray:
             parser.error(f"{', '.join(stray)} need the --gate2-rule they belong to")
-        if args.gate2_rule == "equal_first":
+        if args.gate2_rule in ("equal_first", "time_first"):
             if getattr(args, "exploit", None):
-                parser.error("--gate2-rule equal_first does not go with --exploit (its gate decides on one arm)")
+                parser.error(f"--gate2-rule {args.gate2_rule} does not go with --exploit (its gate decides on one "
+                             "arm)")
             if not (-1 <= args.gate2_min_gain <= 1 and 0 <= args.gate2_promote_z <= 5):
                 parser.error("--gate2-min-gain must be in [-1, 1], --gate2-promote-z in [0, 5]")
         if args.gate2_rule == "sprt":

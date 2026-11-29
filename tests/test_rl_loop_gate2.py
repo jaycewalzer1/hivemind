@@ -624,3 +624,41 @@ def test_real_rules_with_the_real_gate_games_pass_the_check(monkeypatch, capsys,
         rl_loop.main()
     assert "Generator not found" in str(raised.value.code)
     assert "needs --gate2-game-rules" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- time_first (talisman docs/time_strength_runs.md)
+
+def test_time_first_promotes_a_free_gain_and_refuses_an_equal_drop(tmp_path, monkeypatch):
+    up_free = {"equal": BASE, "free": [1.0 if i % 2 and i < 10 else s for i, s in enumerate(BASE)]}
+    world = gate_world(tmp_path, monkeypatch, candidate=up_free, incumbent=IT2_INC, name="up",
+                       gate2_rule="time_first")
+    world.loop().run(1, 1)
+    gate = done(world, "gate2")
+    assert gate["promoted"] is True and gate["reason"].startswith("promoted [time_first]: free d - 0 SE +0.025")
+    assert gate["settings"]["rule"] == "time_first" and gate["settings"]["min_gain"] == 0.0
+    assert gate["settings"]["promote_z"] == 0.0 and gate["rule"]["name"] == "time_first"
+    log = (world.runs / "rl-loop.log").read_text()
+    assert ", rule time_first min_gain 0 promote_z 0)" in log
+    # league1 it2 (equal d -0.015 not significant, free d +0.02) promotes under time_first: equal only blocks a drop.
+    world = gate_world(tmp_path, monkeypatch, candidate=IT2_CAND, incumbent=IT2_INC, name="it2",
+                       gate2_rule="time_first")
+    world.loop().run(1, 1)
+    assert done(world, "gate2")["promoted"] is True
+    drop = {"equal": [0.0] * 200, "free": up_free["free"]}
+    world = gate_world(tmp_path, monkeypatch, candidate=drop, incumbent=IT2_INC, name="drop",
+                       gate2_rule="time_first", gate2_min_gain=0.01)
+    world.loop().run(1, 1)
+    gate = done(world, "gate2")
+    assert gate["promoted"] is False and gate["reason"].startswith("drop in equal [time_first]")
+    assert gate["settings"]["min_gain"] == 0.01
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--gate2", "--gate2-rule", "time_first", "--gate2-sprt-elo1", "5"], "--gate2-sprt-elo1 need the"),
+    (["--gate2", "--gate2-rule", "time_first", "--gate2-promote-z", "9"], "--gate2-promote-z in [0, 5]"),
+    (["--gate2", "--gate2-rule", "time_first", "--gate2-min-gain", "2"], "--gate2-min-gain must be in [-1, 1]"),
+    (["--gate2", "--gate2-rule", "sprt", "--gate2-min-gain", "0.01"], "--gate2-min-gain need the --gate2-rule"),
+])
+def test_the_time_first_flags_are_checked(monkeypatch, capsys, tmp_path, argv, message):
+    test_the_gate2_rule_flags_are_checked(monkeypatch, capsys, tmp_path, argv, message)
+

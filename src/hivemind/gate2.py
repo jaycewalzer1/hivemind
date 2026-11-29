@@ -13,7 +13,8 @@ candidate's and the incumbent's pair scores, SE = sd(x - y) / sqrt(n).
 
 The sum lets the free arm (time management) carry a candidate whose equal-pace score fell (league1 it2: equal d
 -0.015 SE 0.031, free d +0.019 SE 0.009, sum +0.004: promoted). Two opt-in rules (rl-loop --gate2-rule, decide
---rule) decide on the equal arm and let the free arm only block; see decide.
+--rule) decide on the equal arm and let the free arm only block; a third, time_first (talisman
+docs/time_strength_runs.md, the time-only run), decides on the free arm and lets the equal arm only block; see decide.
 
 Standard library only. Command line:
   python -m hivemind.gate2 wave2-json [rl-loop wave 2 flags]   the contender's engine options (wave2.json)
@@ -30,7 +31,7 @@ DROP_MARGIN = 0.02
 MIN_PAIRS = 150
 Z_ONE_SIDED = 1.645
 # The promotion rules (decide); sum is spec v7's and the default.
-RULES = ("sum", "equal_first", "sprt")
+RULES = ("sum", "equal_first", "sprt", "time_first")
 EQUAL_ARM, FREE_ARM = "equal", "free"
 DEFAULT_MIN_GAIN = 0.0
 DEFAULT_PROMOTE_Z = 0.0
@@ -263,6 +264,38 @@ def _free_blocks(result, min_pairs=MIN_PAIRS):
     return None, None
 
 
+def _time_first(result, min_pairs, min_gain, promote_z):
+    """time_first's (detail, reason it does not promote or None, head of the reason): the free arm must gain, the
+    equal arm must be complete and not drop."""
+    free, equal = result[FREE_ARM], result[EQUAL_ARM]
+    d, se = free["d"], free["se"]
+    d_low = None if d is None else (d if not promote_z else (None if se is None else d - promote_z * se))
+    detail = {"name": "time_first", "min_gain": min_gain, "promote_z": promote_z,
+              "free_d_low": None if d_low is None else round(d_low, 6),
+              "free_gain": d_low is not None and d_low >= min_gain,
+              "equal_d": None if equal["d"] is None else round(equal["d"], 6),
+              "equal_se": None if equal["se"] is None else round(equal["se"], 6),
+              "equal_drop": bool(equal["drop"])}
+    why = _no_pairs(FREE_ARM, free)
+    if why is None and not free["complete"]:
+        why = f"incomplete: free {free['pairs']} of {min_pairs} pairs"
+    if why is None and free["drop"]:
+        why = "drop in free"
+    if why is None and not detail["free_gain"]:
+        why = f"no free gain (d - {promote_z:g} SE {_fmt(d_low)} below {min_gain:g})"
+    blocked = _no_pairs(EQUAL_ARM, equal)
+    if blocked is None and not equal["complete"]:
+        blocked = f"incomplete: equal {equal['pairs']} of {min_pairs} pairs"
+    if blocked is None and equal["drop"]:
+        blocked = "drop in equal"
+    detail["equal"] = blocked or "no drop"
+    if why is None:
+        why = blocked
+    head = (f"free d - {promote_z:g} SE {_fmt(d_low)} (>= {min_gain:g}); equal d {_fmt(equal['d'])} SE "
+            f"{_fmt(equal['se'], '.3f')} {'DROP' if equal['drop'] else 'no drop'}")
+    return detail, why, head
+
+
 def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS, rule="sum",
            min_gain=DEFAULT_MIN_GAIN, promote_z=DEFAULT_PROMOTE_Z, elo0=SPRT_ELO0, elo1=SPRT_ELO1,
            alpha=SPRT_ALPHA, beta=SPRT_BETA):
@@ -291,8 +324,16 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
       not apply to the equal arm here (the test's error rates hold at any stopping point), only to the free arm's
       block; margin is reported only. Pair differences off the 1/4 grid are refused (sprt: "invalid").
 
+    time_first: the time policy decides, equal pace may only block (the time-only run: trunk, policy and value
+      frozen, so its equal arm should not move).
+      free    merged with pairs on both sides, complete (min_pairs shared), no drop, and a gain: d - z SE >= min_gain
+              (the same knobs as equal_first; defaults 0 and 0: d >= 0).
+      equal   merged with pairs on both sides, complete (min_pairs shared) and no drop (the v7 test); never adds
+              to the free arm's d.
+
     Under equal_first and sprt an arm whose network has no pairs is named, never scored: the equal arm then cannot
-    promote ("missing: incumbent equal merged with 0 pairs ..."), the free arm as in equal_first (NEW-2)."""
+    promote ("missing: incumbent equal merged with 0 pairs ..."), the free arm as in equal_first (NEW-2). Under
+    time_first either arm with no pairs on either side is named and cannot promote."""
     if rule not in RULES:
         raise ValueError(f"unknown gate rule {rule!r} (one of {', '.join(RULES)})")
     result = {arm: compare(read_pairs(cand_dir, arm), read_pairs(inc_dir, arm), margin, min_pairs) for arm in arms}
@@ -302,14 +343,18 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
         return {**out, "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs}
     if EQUAL_ARM not in arms:
         raise ValueError(f"gate rule {rule} decides on the {EQUAL_ARM} arm: it must be one of the arms")
+    if rule == "time_first" and FREE_ARM not in arms:
+        raise ValueError(f"gate rule {rule} decides on the {FREE_ARM} arm: it must be one of the arms")
     for arm in arms:
         result[arm].update(sides(cand_dir, inc_dir, arm))
     equal = result[EQUAL_ARM]
     each = ", ".join(f"{arm} d {_fmt(r['d'])} SE {_fmt(r['se'], '.3f')} over {r['pairs']} pairs"
                      + (f" (no pairs: {' and '.join(r['missing'])})" if r["missing"] else "")
                      for arm, r in result.items())
-    blocked, note = _free_blocks(result, min_pairs)
-    if rule == "equal_first":
+    blocked, note = (None, None) if rule == "time_first" else _free_blocks(result, min_pairs)
+    if rule == "time_first":
+        detail, why, head = _time_first(result, min_pairs, min_gain, promote_z)
+    elif rule == "equal_first":
         d, se = equal["d"], equal["se"]
         d_low = None if d is None else (d if not promote_z else (None if se is None else d - promote_z * se))
         detail = {"name": rule, "min_gain": min_gain, "promote_z": promote_z,
@@ -341,7 +386,8 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
     if why is None and blocked:
         why = blocked
     promoted = why is None
-    detail["free"] = blocked or note or ("compared" if FREE_ARM in result else "not played")
+    if rule != "time_first":
+        detail["free"] = blocked or note or ("compared" if FREE_ARM in result else "not played")
     reason = f"{why or 'promoted'} [{rule}]: {head}; {each}" + (f"; {note}" if note and promoted else "")
     return {**out, "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs, "rule": detail}
 
@@ -377,8 +423,10 @@ def main(argv=None):
     d.add_argument("--margin", type=float, default=DROP_MARGIN)
     d.add_argument("--min-pairs", type=int, default=MIN_PAIRS)
     d.add_argument("--rule", choices=RULES, default="sum", help="the promotion rule (default: %(default)s)")
-    d.add_argument("--min-gain", type=float, default=DEFAULT_MIN_GAIN, help="equal_first: the least equal gain")
-    d.add_argument("--promote-z", type=float, default=DEFAULT_PROMOTE_Z, help="equal_first: z of d - z SE")
+    d.add_argument("--min-gain", type=float, default=DEFAULT_MIN_GAIN,
+                   help="equal_first: the least equal gain; time_first: the least free gain")
+    d.add_argument("--promote-z", type=float, default=DEFAULT_PROMOTE_Z,
+                   help="equal_first, time_first: z of d - z SE")
     d.add_argument("--elo0", type=float, default=SPRT_ELO0, help="sprt: H0's Elo of the paired outcome")
     d.add_argument("--elo1", type=float, default=SPRT_ELO1, help="sprt: H1's Elo of the paired outcome")
     d.add_argument("--alpha", type=float, default=SPRT_ALPHA, help="sprt: false promotion rate")
