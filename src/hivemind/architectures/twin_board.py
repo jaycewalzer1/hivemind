@@ -299,6 +299,12 @@ class TwinBoardNet(Module):
     :param wait_head: add the wait head (two pass-logit offsets [A, B]);
         forward returns it after arrivals and before think_gain, so
         think_gain stays the last output
+    :param opp_reply_head: add the opponent-reply auxiliary policy head
+        (strength plan rank 7, talisman docs/time_strength_runs.md): per
+        board, the policy of the other team's next decision on that board.
+        It is training-only: only forward_with_opp_reply returns it, and the
+        ONNX export drops it (distill.train.export),
+        so the play network and its ms/node are unchanged
     """
 
     def __init__(self, channels=192, channels_operating=384, kernels=(3,) * 10,
@@ -307,7 +313,7 @@ class TwinBoardNet(Module):
                  value_fc_size=256, se_every=4, mid_attention=False, value_diff=False,
                  block="bottleneck", attention_style="full",
                  planes_per_board=NUM_CLOCKED_CHANNELS_PER_BOARD, arrivals=False,
-                 think_gain=False, think_gain_timing=False, wait_head=False):
+                 think_gain=False, think_gain_timing=False, wait_head=False, opp_reply_head=False):
         super().__init__()
         planes = self.planes_per_board = planes_per_board
         self.stem = _Stem(channels=channels, nb_input_channels=planes)
@@ -348,10 +354,24 @@ class TwinBoardNet(Module):
         self.think_gain_head = (_ThinkGainHead(channels, timing=timing if think_gain_timing else 0)
                                 if think_gain else None)
         self.wait_head = _WaitHead(channels, timing) if wait_head else None
+        # Built last, so every other parameter initialises as without it.
+        self.opp_reply_head = (_PolicyHead(8, 8, channels, channels_policy_head, 0, "relu", True)
+                               if opp_reply_head else None)
         # The exporter reads these.
         self.joint_policy_rank = 0
 
     def forward(self, x):
+        return self._forward(x, False)
+
+    def forward_with_opp_reply(self, x):
+        """Training only (a network with the opponent-reply head): (the
+        outputs, (opp_a, opp_b)). forward keeps its one-argument signature,
+        so the ONNX export traces exactly as before."""
+        if self.opp_reply_head is None:
+            raise ValueError("forward_with_opp_reply needs a network with the opponent-reply head")
+        return self._forward(x, True)
+
+    def _forward(self, x, opp_reply):
         batch_size = x.shape[0]
         board_a, board_b = x.split(self.planes_per_board, dim=1)
         stacked = torch.cat((board_a, board_b), dim=0)
@@ -384,6 +404,9 @@ class TwinBoardNet(Module):
             outputs += (self.wait_head(out, batch_size, timing),)
         if self.think_gain_head is not None:
             outputs += (self.think_gain_head(out, batch_size, timing),)
+        if opp_reply:
+            reply = self.opp_reply_head(out)
+            return outputs, (reply[:batch_size], reply[batch_size:])
         return outputs
 
 
@@ -411,7 +434,7 @@ def get_twin_board_model(size="twin-m", mid_attention=False, value_diff=False,
                          block="bottleneck", attention_style="full", se_every=4,
                          channels=None, blocks=None, attention_dim=None,
                          planes_per_board=NUM_CLOCKED_CHANNELS_PER_BOARD, arrivals=False,
-                         think_gain=False, think_gain_timing=False, wait_head=False):
+                         think_gain=False, think_gain_timing=False, wait_head=False, opp_reply_head=False):
     """A named size, optionally overriding its shape (channels, blocks,
     attention_dim) and design options. Dense blocks use 3x3 kernels only."""
     base_channels, operating, base_blocks, base_attention = TWIN_BOARD_SIZES[size]
@@ -429,7 +452,7 @@ def get_twin_board_model(size="twin-m", mid_attention=False, value_diff=False,
                         block=block, attention_style=attention_style,
                         planes_per_board=planes_per_board, arrivals=arrivals,
                         think_gain=think_gain, think_gain_timing=think_gain_timing,
-                        wait_head=wait_head)
+                        wait_head=wait_head, **({"opp_reply_head": True} if opp_reply_head else {}))
 
 
 STEM_WEIGHT = "stem.body.0.weight"
@@ -466,7 +489,7 @@ def widen_to_wide_planes(state_dict):
 
 
 def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_gain=None,
-                               think_gain_timing=None, wait_head=None):
+                               think_gain_timing=None, wait_head=None, opp_reply_head=None):
     """The network in a training checkpoint (a path or a loaded dict), widened
     to the clock planes when it predates them, with its size and variant. The
     returned variant records the widened input, so saving it keeps the shape.
@@ -486,7 +509,9 @@ def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_
     would lose them). `wait_head=True` adds a fresh wait head (offsets 0, no
     change), False drops one, None keeps what the checkpoint has. Neither key
     is written into the variant while off, so other variants stay as they
-    were."""
+    were. `opp_reply_head` (strength plan rank 7) works like `wait_head`: True
+    adds a fresh opponent-reply head, False drops one (the ONNX export does),
+    None keeps it; it never changes the other outputs."""
     if not isinstance(checkpoint, dict):
         checkpoint = torch.load(checkpoint, map_location=map_location)
     size = checkpoint["size"]
@@ -519,11 +544,16 @@ def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_
     if not variant.get("wait_head"):
         variant.pop("wait_head", None)
         state = {key: value for key, value in state.items() if not key.startswith("wait_head.")}
+    if opp_reply_head is not None:
+        variant["opp_reply_head"] = opp_reply_head
+    if not variant.get("opp_reply_head"):
+        variant.pop("opp_reply_head", None)
+        state = {key: value for key, value in state.items() if not key.startswith("opp_reply_head.")}
     model = get_twin_board_model(size, **variant)
     missing, unexpected = model.load_state_dict(state, strict=False)
-    # Only a freshly added arrivals, wait or think_gain head may be missing.
-    if unexpected or any(not key.startswith(("arrivals_head.", "think_gain_head.", "wait_head."))
-                         for key in missing):
+    # Only a freshly added arrivals, wait, think_gain or opponent-reply head may be missing.
+    fresh = ("arrivals_head.", "think_gain_head.", "wait_head.", "opp_reply_head.")
+    if unexpected or any(not key.startswith(fresh) for key in missing):
         raise RuntimeError(f"checkpoint does not fit {size} {variant}: missing {missing}, "
                            f"unexpected {unexpected}")
     return model, size, variant

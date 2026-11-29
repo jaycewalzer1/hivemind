@@ -39,7 +39,8 @@ from hivemind.constants import NUM_CLOCKED_CHANNELS_PER_BOARD, NUM_WIDE_CHANNELS
 from hivemind.paths import PROJECT_ROOT
 
 
-TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "think_gain", "wait", "kl_anchor")
+TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "think_gain", "wait", "kl_anchor",
+         "opp_reply")
 # Wave 2b arrivals loss: per piece type P, N, B, R, Q, the same in all four
 # pockets; a lost queen in a partner's pocket matters most.
 ARRIVALS_TYPE_WEIGHTS = (1.0, 2.0, 2.0, 2.0, 4.0)
@@ -71,6 +72,8 @@ TRAIN_HEADS = ("all", "strength", "time")
 TIME_HEADS = ("wait_head.", "think_gain_head.")
 # Terms --train-heads time leaves at weight 0 (their parameters are frozen).
 STRENGTH_TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "kl_anchor")
+# Strength plan rank 7 (docs/time_strength_runs.md section 8): the opponent-reply term's weight when on.
+DEFAULT_OPP_REPLY_WEIGHT = 0.15
 
 
 class Heads:
@@ -81,8 +84,66 @@ class Heads:
     anchor network (frozen, eval) or None, and `anchor_narrow` when it reads
     the 78 narrow planes of wide inputs."""
 
-    def __init__(self, mode="all", wait=False, anchor=None, anchor_narrow=False):
+    def __init__(self, mode="all", wait=False, anchor=None, anchor_narrow=False, opp_reply=False, surprise=0.0,
+                 prior=None, prior_narrow=False):
         self.mode, self.wait, self.anchor, self.anchor_narrow = mode, wait, anchor, anchor_narrow
+        # Strength plan ranks 7 and 6 (section 8): the opponent-reply term, and surprise weighting with its
+        # prior network (frozen, eval; prior_narrow like anchor_narrow).
+        self.opp_reply, self.surprise, self.prior, self.prior_narrow = opp_reply, surprise, prior, prior_narrow
+
+
+def opp_reply_loss(logits, targets):
+    """The opponent-reply term: per board, cross-entropy of the head's softmax over all 4672 entries (the
+    opponent's legal set is not known at our record) against the label (hivemind.distill.opp_reply). Per row:
+    (mean over its labelled boards, their number)."""
+    losses, valids = [], []
+    for board_logits, (target, mask) in zip(logits, targets):
+        log_probs = F.log_softmax(board_logits.float(), dim=1)
+        losses.append(-(target * log_probs).sum(1))
+        valids.append(mask.float())
+    loss, valid = torch.stack(losses, 1), torch.stack(valids, 1)
+    count = valid.sum(1)
+    return (loss * valid).sum(1) / count.clamp_min(1), count
+
+
+def surprise_kl(policy_targets, prior_logits):
+    """Per row: KL(target || prior) over each board's legal actions, averaged over the boards on turn, and
+    whether the row has any (a playout-cap fast record has none)."""
+    kls, valids = [], []
+    for (target, legal, mask), prior in zip(policy_targets, prior_logits):
+        log_q = torch.where(legal, F.log_softmax(prior.float().masked_fill(~legal, float("-inf")), dim=1), 0.0)
+        positive = legal & (target > 0)
+        log_p = torch.where(positive, target.clamp_min(1e-30).log(), 0.0)
+        kls.append(torch.where(positive, target * (log_p - log_q), 0.0).sum(1).clamp_min(0))
+        valids.append(mask.float())
+    kl, valid = torch.stack(kls, 1), torch.stack(valids, 1)
+    count = valid.sum(1)
+    return (kl * valid).sum(1) / count.clamp_min(1), count > 0
+
+
+@torch.no_grad()
+def surprise_weights(batch, heads):
+    """Strength plan rank 6: per-row loss weights (1 - s) + s * KL_i / mean KL, s = heads.surprise, on search
+    rows (source 1) with a policy; every other row 1. KL(target || prior) with the prior recomputed by
+    heads.prior (HDST stores no prior). The mean is over the batch's weighted rows, so their mean weight is 1;
+    the weights carry no gradient."""
+    source = batch.get("source", torch.zeros_like(batch["value"]))
+    planes = batch["planes"]
+    if heads.prior_narrow:
+        from hivemind.wide import narrow_inputs
+        planes = narrow_inputs(planes)
+    prior = heads.prior(planes)[1]
+    policies = batch["policy"]
+    if heads.mode == "strength":
+        policies = [non_pass_targets(*policy) for policy in policies]
+    kl, has_policy = surprise_kl(policies, prior)
+    eligible = (source == 1) & has_policy
+    weights = torch.ones_like(kl)
+    if bool(eligible.any()):
+        mean = kl[eligible].mean()
+        if float(mean) > 1e-12:
+            weights = torch.where(eligible, (1 - heads.surprise) + heads.surprise * kl / mean, weights)
+    return weights
 
 
 def non_pass_targets(target, legal, mask):
@@ -233,7 +294,11 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None):
     root Q into the WDL target (wdl_target); 0 is the outcome alone. `heads`
     (Heads) adds --train-heads strength's non-pass policy, the wait term and
     the KL anchor; None is today's loss."""
-    outputs = model(batch["planes"])
+    opp_reply = None
+    if heads is not None and heads.opp_reply:
+        outputs, opp_reply = model.forward_with_opp_reply(batch["planes"])
+    else:
+        outputs = model(batch["planes"])
     value, (policy_a, policy_b), _, wdl_logits, plys = outputs[:5]
     per_row = {}
     policies = batch["policy"]
@@ -265,6 +330,8 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None):
         with torch.no_grad():
             anchor_a, anchor_b = heads.anchor(planes)[1]
         per_row["kl_anchor"] = kl_anchor_loss((policy_a, policy_b), (anchor_a, anchor_b), policies)
+    if opp_reply is not None and "opp_reply" in batch:
+        per_row["opp_reply"] = opp_reply_loss(opp_reply, batch["opp_reply"])
     return per_row, (value, policy_a, policy_b)
 
 
@@ -289,10 +356,14 @@ def losses(model, batch, weights, q_blend=0.0, heads=None):
     """
     per_row, outputs = (_loss_rows(model, batch, q_blend, heads=heads) if heads is not None
                         else _loss_rows(model, batch, q_blend))
+    # --surprise-weight (strength plan rank 6): a weighted mean within each source; validation is unweighted.
+    row_weight = surprise_weights(batch, heads) if heads is not None and heads.surprise else None
     total, terms = 0.0, {}
     for name, (loss, valid) in per_row.items():
         for source, mask in _source_masks(batch, weights):
             active = valid * mask
+            if row_weight is not None:
+                active = active * row_weight
             weight = (weights[source] if source is not None else weights).get(name, 0.0)
             total = total + weight * (loss * active).sum() / active.sum().clamp_min(1)
         terms[name] = (loss * valid).sum() / valid.sum().clamp_min(1)
@@ -347,7 +418,7 @@ def evaluate(model, dataset, weights, batch_size=2048, heads=None):
 
 # The arrivals head (wave 2b) and the think_gain head (spec v7) start from
 # zero, so they train at the heads' rate.
-HEADS = ("policy_head.", "value_head.", "arrivals_head.", "think_gain_head.", "wait_head.")
+HEADS = ("policy_head.", "value_head.", "arrivals_head.", "think_gain_head.", "wait_head.", "opp_reply_head.")
 
 
 def parameter_groups(model, lr, trunk_lr=None):
@@ -396,10 +467,26 @@ class NewInputRate:
 
 def concat_batches(first, second):
     """One batch from two (the raw and search streams)."""
-    merged = {key: torch.cat((first[key], second[key])) for key in first if key != "policy"}
+    merged = {key: torch.cat((first[key], second[key])) for key in first if key not in ("policy", "opp_reply")}
     merged["policy"] = [tuple(torch.cat(pair) for pair in zip(a, b))
                         for a, b in zip(first["policy"], second["policy"])]
+    if "opp_reply" in first:  # --opp-reply-head: per board (target, mask)
+        merged["opp_reply"] = [tuple(torch.cat(pair) for pair in zip(a, b))
+                               for a, b in zip(first["opp_reply"], second["opp_reply"])]
     return merged
+
+
+def frozen_policy_net(source, model, flag):
+    """(network, narrow) for the KL anchor's kind of side network: the checkpoint at `source` without the
+    optional heads, frozen and in eval mode; narrow when it reads the narrow planes of a wide model's inputs."""
+    net = load_twin_board_checkpoint(source, think_gain=False, wait_head=False, opp_reply_head=False)[0].eval()
+    for parameter in net.parameters():
+        parameter.requires_grad_(False)
+    if net.planes_per_board == model.planes_per_board:
+        return net, False
+    if net.planes_per_board == NUM_CLOCKED_CHANNELS_PER_BOARD and model.planes_per_board == NUM_WIDE_CHANNELS_PER_BOARD:
+        return net, True
+    raise SystemExit(f"{flag} reads {net.planes_per_board} planes per board, the network {model.planes_per_board}")
 
 
 def main():
@@ -507,6 +594,19 @@ def main():
     group.add_argument("--kl-anchor-model", type=Path, default=None,
                        help="The anchor's training checkpoint (default: twin-s-clock-it13's, "
                             "hivemind.network.DESTINATIONS['clock-it13-checkpoint'])")
+    group = parser.add_argument_group("strength plan extras (talisman docs/time_strength_runs.md section 8)")
+    group.add_argument("--opp-reply-head", action="store_true",
+                       help="Rank 7: add (or keep) the opponent-reply head and train it on the other team's next "
+                            "search policy on each board (hivemind.distill.opp_reply labels, built next to the "
+                            "search chunks when missing). Training only: the ONNX export drops it")
+    group.add_argument("--opp-reply-weight", type=float, default=None,
+                       help=f"Weight of the opponent-reply term (default {DEFAULT_OPP_REPLY_WEIGHT}; needs "
+                            f"--opp-reply-head)")
+    group.add_argument("--surprise-weight", type=float, default=0.0, metavar="S",
+                       help="Rank 6: weight search rows that carry a policy by (1 - S) + S * KL(target || prior) / "
+                            "batch mean, the prior recomputed by --surprise-prior. 0 (default): off")
+    group.add_argument("--surprise-prior", type=Path, default=None,
+                       help="Checkpoint whose raw policy is the prior (default: --init, the generator in rl-loop)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-compile", action="store_true",
                         help="Skip torch.compile of the residual blocks (about 1.5x slower)")
@@ -525,6 +625,16 @@ def main():
         parser.error("--kl-anchor-model needs --kl-anchor-weight > 0")
     if args.kl_anchor_weight and args.train_heads == "time":
         parser.error("--kl-anchor-weight trains the policy: not with --train-heads time")
+    if args.opp_reply_weight is not None and (not args.opp_reply_head or args.opp_reply_weight < 0):
+        parser.error("--opp-reply-weight needs --opp-reply-head and must be >= 0")
+    if not 0 <= args.surprise_weight <= 1:
+        parser.error("--surprise-weight must be in [0, 1]")
+    if args.surprise_prior is not None and not args.surprise_weight:
+        parser.error("--surprise-prior needs --surprise-weight > 0")
+    if args.surprise_weight and args.surprise_prior is None and args.init is None:
+        parser.error("--surprise-weight needs a prior: --init or --surprise-prior")
+    if (args.opp_reply_head or args.surprise_weight) and args.train_heads == "time":
+        parser.error("--opp-reply-head and --surprise-weight train the trunk and policy: not with --train-heads time")
 
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -589,7 +699,8 @@ def main():
         model, size, variant = load_twin_board_checkpoint(
             args.init, wide=True if args.wide else None, think_gain=True if args.think_weight > 0 else None,
             **({"think_gain_timing": True} if args.think_timing else {}),
-            **({"wait_head": True} if args.wait_head else {}))
+            **({"wait_head": True} if args.wait_head else {}),
+            **({"opp_reply_head": True} if args.opp_reply_head else {}))
         print(f"starting from {args.init} ({size}, {variant})", flush=True)
     else:
         if args.wide:
@@ -600,13 +711,15 @@ def main():
                 variant.update(think_gain_timing=True)
         if args.wait_head:
             variant.update(wait_head=True)
+        if args.opp_reply_head:
+            variant.update(opp_reply_head=True)
         model = get_twin_board_model(size, **variant)
     planes_layout = layout(model)
     heads = None
     has_wait = getattr(model, "wait_head", None) is not None
     if args.train_heads == "time" and not has_wait and getattr(model, "think_gain_head", None) is None:
         parser.error("--train-heads time needs a wait or think_gain head (--wait-head, --think-weight > 0)")
-    if args.train_heads != "all" or has_wait or args.kl_anchor_weight:
+    if args.train_heads != "all" or has_wait or args.kl_anchor_weight or args.opp_reply_head or args.surprise_weight:
         wait_weight = 1.0 if args.wait_weight is None else args.wait_weight
         weights = head_weights(weights, args.train_heads, wait_weight)
         for table in weights.values():
@@ -630,6 +743,18 @@ def main():
                   + (" (on the narrow planes of the wide inputs)" if anchor_narrow else ""), flush=True)
         heads = Heads(args.train_heads, wait=has_wait and args.train_heads != "strength", anchor=anchor,
                       anchor_narrow=anchor_narrow)
+        if args.opp_reply_head:
+            heads.opp_reply = True
+            opp_weight = DEFAULT_OPP_REPLY_WEIGHT if args.opp_reply_weight is None else args.opp_reply_weight
+            for table in weights.values():
+                table["opp_reply"] = opp_weight
+            print(f"opponent-reply head at weight {opp_weight} (not exported)", flush=True)
+        if args.surprise_weight:
+            prior_source = args.surprise_prior or args.init
+            heads.surprise = args.surprise_weight
+            heads.prior, heads.prior_narrow = frozen_policy_net(prior_source, model, "--surprise-prior")
+            print(f"surprise weighting {args.surprise_weight}, prior {prior_source}"
+                  + (" (on the narrow planes of the wide inputs)" if heads.prior_narrow else ""), flush=True)
         freeze_for(model, args.train_heads)
         print(f"train heads {args.train_heads}: "
               f"{sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.4f}M of "
@@ -637,8 +762,24 @@ def main():
               + (f", wait weight {wait_weight}" if heads.wait else ""), flush=True)
     head_kwargs = {"heads": heads} if heads is not None else {}
 
+    dataset_type = DistillDataset
+    if args.opp_reply_head:
+        from hivemind.distill import opp_reply
+        dataset_type = opp_reply.dataset_class()
+        for directory in dict.fromkeys(path.parent for path in chunk_paths(
+                [*args.search_data, *args.replay_data, *args.search_val])):
+            try:
+                print(f"opponent-reply labels {json.dumps(opp_reply.write_labels(directory))}", flush=True)
+            except opp_reply.LabelError as error:
+                raise SystemExit(f"--opp-reply-head: {error}")
+
     def read(path):
-        return read_chunk(path, layout=planes_layout)
+        chunk = read_chunk(path, layout=planes_layout)
+        return opp_reply.attach(path, chunk) if args.opp_reply_head else chunk
+
+    def probe_chunk(chunk, count):
+        cut = head_chunk(chunk, count)
+        return {**cut, **opp_reply.head(chunk, count)} if args.opp_reply_head else cut
 
     def batches(paths, window, rows, source):
         """Endless batches of `rows` positions; every position once per pass."""
@@ -646,8 +787,8 @@ def main():
             order = rotation.permutation(len(paths))
             for start in range(0, len(order), window):
                 data = None  # free the previous window before loading the next
-                data = DistillDataset([read(paths[i]) for i in order[start:start + window]], device,
-                                      source=source)
+                data = dataset_type([read(paths[i]) for i in order[start:start + window]], device,
+                                    source=source)
                 shuffled = torch.randperm(len(data), device=device)
                 for first in range(0, len(data) - rows + 1, rows):
                     yield data.batch(shuffled[first:first + rows])
@@ -671,14 +812,14 @@ def main():
             batch = concat_batches(batch, part)
         return batch
 
-    val = (DistillDataset([read(p) for p in chunk_paths(args.val)], device)
+    val = (dataset_type([read(p) for p in chunk_paths(args.val)], device)
            if args.val else None)
     # A fixed slice of the training data, scored like the validation set: the
     # gap between the two says whether more data would help.
-    train_probe = (DistillDataset([head_chunk(read((pool or search_pool)[0]), args.train_probe)], device,
-                                  source=0 if pool else 1)
+    train_probe = (dataset_type([probe_chunk(read((pool or search_pool)[0]), args.train_probe)], device,
+                                source=0 if pool else 1)
                    if args.train_probe else None)
-    search_val = (DistillDataset([read(p) for p in chunk_paths(args.search_val)], device, source=1)
+    search_val = (dataset_type([read(p) for p in chunk_paths(args.search_val)], device, source=1)
                   if args.search_val else None)
     print(f"train {len(pool)} chunks ({positions} positions, window {window}), "
           f"val {len(val) if val is not None else 0}", flush=True)
@@ -700,6 +841,8 @@ def main():
     model = model.to(device)
     if heads is not None and heads.anchor is not None:
         heads.anchor = heads.anchor.to(device)
+    if heads is not None and heads.prior is not None:
+        heads.prior = heads.prior.to(device)
     if device.type == "cuda" and not args.no_compile:
         # In place, so state_dict keys are unchanged. The whole model does not
         # compile (its heads return views of shared tensors).
@@ -793,7 +936,8 @@ def export(out, size, checkpoint_name="best.pt", path=None, fp32_path=None):
 
     from hivemind.inference.onnx_graph import topologically_sort_graph
 
-    model, size, _ = load_twin_board_checkpoint(out / checkpoint_name)
+    # The opponent-reply head (strength plan rank 7) is training only: never in the play network.
+    model, size, _ = load_twin_board_checkpoint(out / checkpoint_name, opp_reply_head=False)
     model.eval()
     names = (OUTPUT_NAMES + ((ARRIVALS_OUTPUT,) if model.arrivals_head is not None else ())
              + ((WAIT_OUTPUT,) if getattr(model, "wait_head", None) is not None else ())

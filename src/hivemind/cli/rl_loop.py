@@ -140,6 +140,7 @@ import time
 from hivemind import exploit
 from hivemind import gate2 as two_score
 from hivemind import time_strength
+from hivemind import trainer_extras
 from hivemind import wave2
 from hivemind.cli import selfplay, train
 from hivemind.constants import NUM_WIDE_CHANNELS
@@ -1264,14 +1265,19 @@ class Loop:
                  f"(replay share {fraction}, {len(old)} dirs, batch {self.args.batch_size})"
                  + ("" if balance is None else f", search balance steps rule {rule}, trainer args "
                     f"{' '.join(balance.get('trainer_args') or []) or 'none'}"))
+        extras = trainer_extras.trainer_args(self.args)  # docs/time_strength_runs.md section 8
+        if "--search-q-blend" in extras and "--search-q-blend" in [str(a) for a in (balance or {}).get(
+                "trainer_args") or []]:
+            raise StageFailed("--search-q-blend is set both by rl-loop and by the search balance plan")
         command = train.distill_command(init, new, [self.it / "search" / "val"], old, steps, fraction,
-                                        self.args.batch_size, self.n, out, self.teacher_val,
+                                        self.args.batch_size, trainer_extras.train_seed(self.args, self.n),
+                                        out, self.teacher_val,
                                         lr=self.option("lr"), trunk_lr=self.option("trunk_lr"),
                                         extra=(["--arrivals-weight", str(self.option("arrivals_weight"))]
                                                if self.option("wide") else [])
                                         + [str(a) for a in (balance or {}).get("trainer_args") or []]
                                         + self.think_trainer_args()
-                                        + time_strength.trainer_args(self.args))
+                                        + time_strength.trainer_args(self.args) + extras)
         with log.open("w") as stream:
             if subprocess.run(command, cwd=PROJECT_ROOT, stdout=stream, stderr=subprocess.STDOUT,
                               env={**os.environ, **train.TRAINING_ENV}).returncode:
@@ -1291,6 +1297,10 @@ class Loop:
         if time_strength.active(self.args):
             # talisman docs/time_strength_runs.md (--train-heads, --wait-head, --kl-anchor-*).
             marker["heads_trainer_args"] = time_strength.trainer_args(self.args)
+        if trainer_extras.active(self.args):
+            # Strength plan extras (--search-q-blend, --surprise-weight, --opp-reply-head, --train-seed).
+            marker["extras_trainer_args"] = extras
+            marker["train_seed"] = trainer_extras.train_seed(self.args, self.n)
         self.mark("train", marker)
         self.archive(self.n, *replays)
         if not self.args.keep_selfplay:
@@ -2436,6 +2446,7 @@ def main():
             module_dests[name] = [action.dest for action in parser._actions if action.dest not in before]
     exploit.add_arguments(parser)  # spec v8: --exploit* (hivemind.exploit, standard library)
     time_strength.add_arguments(parser)  # --train-heads, --wait-head, --kl-anchor-* (docs/time_strength_runs.md)
+    trainer_extras.add_arguments(parser)  # strength plan extras (docs/time_strength_runs.md section 8)
     args = parser.parse_args()
     try:
         args.wave2_options = wave2.from_args(args)
@@ -2446,6 +2457,7 @@ def main():
             module.validate(args, parser)
     exploit.validate(args, parser)
     time_strength.validate(args, parser)
+    trainer_extras.validate(args, parser)
     args.league_on = modules["league"] is not None and bool(modules["league"].active(args))
     args.think_on = modules["think"] is not None and any(
         getattr(args, dest) != parser.get_default(dest) for dest in module_dests.get("think", ()))
