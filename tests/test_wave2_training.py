@@ -71,6 +71,30 @@ def test_real_rules_send_no_rule_the_real_game_lacks():
         wave2.from_args(parser.parse_args(["--real-rules", "--base-mix", "120000:1", "--hybrid"]))
 
 
+
+@pytest.mark.parametrize("extra, named", [
+    (["--sit-gate", "true"], "--sit-gate true"),
+    (["--sit-gat", "true"], "--sit-gate true"),          # an abbreviation argparse resolves
+    (["--sitoff", "5000"], "--sitoff-ms 5000"),
+    (["--sit-plane", "lead"], "--sit-plane lead"),
+    (["--fifty-move-draw=true"], "--fifty-move-draw true"),
+    (["--flag-loss", "false"], "--flag-loss false"),
+    (["--durative-tree", "false", "--hybrid-mod", "gate"], "--hybrid-mode gate"),
+])
+def test_real_rules_refuse_a_switch_that_puts_a_rule_back(extra, named):
+    # Review 2026-11-28: the launchers' guards matched exact spellings; the refusal now sits where flags resolve.
+    parser = argparse.ArgumentParser()
+    wave2.add_arguments(parser)
+    with pytest.raises(ValueError, match="puts back a rule real bughouse lacks") as raised:
+        wave2.from_args(parser.parse_args(["--real-rules", "--base-mix", "120000:1", *extra]))
+    assert named in str(raised.value)
+    # Restating a real-rules value is fine, and without --real-rules every switch is as before.
+    same = wave2.from_args(parser.parse_args(["--real-rules", "--base-mix", "120000:1", "--sit-gate", "false"]))
+    assert same == wave2.from_args(parser.parse_args(["--real-rules", "--base-mix", "120000:1"]))
+    if "--hybrid-mod" not in extra:
+        wave2.from_args(parser.parse_args(["--wave2", *extra]))
+
+
 def test_sit_plane_and_sitoff_options():
     assert wave2.Options(sit_plane="always").engine_args() == ["--sit-plane", "always"]
     with pytest.raises(ValueError):

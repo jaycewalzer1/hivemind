@@ -294,6 +294,15 @@ def from_args(args):
     for name in ("hybrid_mode", *HYBRID_KNOBS):
         if getattr(args, name, None) is not None:
             changes[name] = getattr(args, name)
+    if getattr(args, "real_rules", False):
+        # An explicit switch may not put back a rule real bughouse lacks (abbreviated flags reach here resolved).
+        back = [f"--{name.replace('_', '-')} {changes[name]}".replace("True", "true").replace("False", "false")
+                for name, value in REAL_RULES.items() if changes[name] != value]
+        if changes.get("hybrid_mode", "off") != "off":
+            back.append(f"--hybrid-mode {changes['hybrid_mode']}")
+        if back:
+            raise ValueError(f"--real-rules: {', '.join(back)} puts back a rule real bughouse lacks "
+                             "(talisman docs/real_rules.md)")
     return replace(base, **changes)
 
 
@@ -316,7 +325,7 @@ def add_arguments(parser):
     group.add_argument("--real-rules", action="store_true",
                        help="No rule real bughouse lacks: --durative-tree true --sit-gate false "
                             "--sit-plane always --sitoff-ms 0 --flag-loss true --blockable-check-not-mate true "
-                            "--fifty-move-draw false (an explicit switch overrides it; needs a base mix)")
+                            "--fifty-move-draw false (an explicit switch that undoes one of them is refused; needs a base mix)")
     group.add_argument("--base-mix", default=None, help="MS:WEIGHT,... or off")
     group.add_argument("--team-tree-reuse-tolerance-ms", type=int, default=None,
                        help="Wave 2c: largest clock difference --team-tree-reuse adopts (default 250)")
