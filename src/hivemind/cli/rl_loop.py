@@ -2514,6 +2514,10 @@ def main():
             parser.error("--gate2-min-pairs is more pairs than --gate2-games plays")
         if not (args.gate2_drop_margin >= 0 and args.gate2_poll_s >= 0 and args.gate2_timeout_h > 0):
             parser.error("--gate2-drop-margin and --gate2-poll-s must be non-negative, --gate2-timeout-h positive")
+        if getattr(args, "real_rules", False) and args.gate2_game_rules != "real":
+            # the v3 games adjudicate a mutual sit after 5 s (talisman docs/real_rules.md A8): never under real rules
+            parser.error("--real-rules with --gate2 needs --gate2-game-rules real (the gate's games under v3 rules "
+                         "would decide the promotions)")
         stray = [f"--{name.replace('_', '-')}" for rule, names in GATE2_RULE_KNOBS.items() if rule != args.gate2_rule
                  for name in names if getattr(args, name) != parser.get_default(name)]
         if stray:

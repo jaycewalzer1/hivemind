@@ -602,6 +602,9 @@ def test_v3_game_rules_are_the_gate_before_the_flag(tmp_path, monkeypatch, pre_r
 @pytest.mark.parametrize("argv, message", [
     (["--gate2-game-rules", "real"], "need --gate2"),
     (["--gate2", "--gate2-game-rules", "fics"], "invalid choice"),
+    # review 2026-11-28: real-rules training with the gate's games under v3 (sit-off adjudication) is refused
+    (["--real-rules", "--wave2", "--gate2"], "--real-rules with --gate2 needs --gate2-game-rules real"),
+    (["--real-rules", "--wave2", "--gate2", "--gate2-game-rules", "v3"], "needs --gate2-game-rules real"),
 ])
 def test_the_gate2_game_rules_flag_is_checked(monkeypatch, capsys, tmp_path, argv, message):
     script = gate_script(tmp_path)
@@ -611,3 +614,13 @@ def test_the_gate2_game_rules_flag_is_checked(monkeypatch, capsys, tmp_path, arg
         rl_loop.main()
     assert raised.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_real_rules_with_the_real_gate_games_pass_the_check(monkeypatch, capsys, tmp_path):
+    script = gate_script(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["rl-loop", "--real-rules", "--wave2", "--gate2", "--gate2-game-rules", "real",
+                                      "--gate2-script", str(script), "--generator", str(tmp_path / "none.onnx")])
+    with pytest.raises(SystemExit) as raised:
+        rl_loop.main()
+    assert "Generator not found" in str(raised.value.code)
+    assert "needs --gate2-game-rules" not in capsys.readouterr().err
