@@ -417,13 +417,15 @@ FORK = PROJECT_ROOT
 @pytest.fixture(scope="module")
 def base_train(tmp_path_factory):
     """distill/train.py before the --human-data hook (the parent of the commit
-    that added it, or HEAD while it is uncommitted), as a module."""
+    that brought it in, 625f97f, or HEAD while it is uncommitted), as a module."""
     import importlib.util
 
     try:
-        sha = subprocess.run(["git", "log", "-1", "--format=%H", "--grep", "distill-train --human-data", "--",
-                              "src/hivemind/distill/train.py"], cwd=FORK, capture_output=True, text=True,
-                             check=True).stdout.strip()
+        # The oldest commit whose train.py has the flag (git log -S finds where it appeared).
+        shas = subprocess.run(["git", "log", "--format=%H", "-S", '"--human-data"', "--",
+                               "src/hivemind/distill/train.py"], cwd=FORK, capture_output=True, text=True,
+                              check=True).stdout.split()
+        sha = shas[-1] if shas else ""
         source = subprocess.run(["git", "show", f"{sha + '^' if sha else 'HEAD'}:src/hivemind/distill/train.py"],
                                 cwd=FORK, capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
