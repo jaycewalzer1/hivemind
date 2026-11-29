@@ -470,9 +470,28 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
     const float sqrtVisits = std::sqrt(static_cast<float>(visits));
     const float c = SearchParams::get_cpuct(
         static_cast<float>(visits), config.cpuctInit, config.cpuctBase);
-    const float explorationBase = c * sqrtVisits;
+    float explorationBase = c * sqrtVisits;
+    if (config.varianceScaledCpuct && !rootGumbelEnabled) {
+        explorationBase *= variance_cpuct_factor_locked(config);
+    }
 
     const size_t limit = std::min(numExpanded, children.size());
+
+    // Rank 11, root epsilon-greedy (strength plan 2026-11-28): with
+    // probability rootEpsilonGreedy this root selection ranks the selectable
+    // children by a random key instead of PUCT, a uniform random choice.
+    bool epsilonPick = false;
+    uint64_t epsilonKey = 0;
+    if (config.rootEpsilonGreedy > 0.0f && !rootGumbelEnabled
+        && m_depth.load(std::memory_order_relaxed) == 0) {
+        epsilonKey = SearchParams::splitmix64(
+            config.rootNoiseSeed ^ SearchParams::EPSILON_GREEDY_SALT
+            ^ positionHash.load(std::memory_order_relaxed)
+            ^ SearchParams::splitmix64(
+                s_epsilonDraws.fetch_add(1, std::memory_order_relaxed)));
+        epsilonPick = static_cast<double>(epsilonKey >> 11) * 0x1.0p-53
+            < static_cast<double>(config.rootEpsilonGreedy);
+    }
 
     const float fpuQ = selection_fpu_q_locked(config, visits);
 
@@ -491,12 +510,26 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
             }
         }
     }
+    // Strength plan rank 9 (KataGo forced playouts): at the root, an edge in
+    // scope below sqrt(k P N) visits (virtual loss counted) goes first.
+    const bool forcedActive = config.forcedPlayoutsK > 0.0f
+        && !rootGumbelEnabled && m_depth.load(std::memory_order_relaxed) == 0;
+    std::vector<uint8_t> forcedScope;
+    if (forcedActive) {
+        const std::array<bool, 2> canMove = boards_with_a_move_locked();
+        forcedScope.resize(limit, 0);
+        for (size_t index = 0; index < limit; ++index) {
+            forcedScope[index] = forced_playout_scope_locked(
+                index, config.forcedPlayoutsEdges, canMove) ? 1 : 0;
+        }
+    }
 
     while (true) {
         float bestScore = -std::numeric_limits<float>::infinity();
         int bestGumbelProgress = std::numeric_limits<int>::max();
         std::shared_ptr<Node> bestChild = nullptr;
         int selectedIdx = -1;
+        bool bestForced = false;
 
         auto considerChild = [&](size_t i) -> bool {
             if (!children[i]
@@ -534,6 +567,11 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
                     + config.rootGumbelValueScale * solverQ;
                 gumbelProgress = static_cast<int>(n_effective)
                     - gumbelBaselines[i];
+            } else if (epsilonPick) {
+                // 24 random bits, exact in a float: ties are vanishingly rare
+                // and fall to the lower index as below.
+                score = static_cast<float>(
+                    SearchParams::splitmix64(epsilonKey ^ (i + 1)) >> 40);
             } else {
                 const float u_i = explorationBase * edge.prior
                     / (1.0f + static_cast<float>(n_effective));
@@ -550,8 +588,12 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
                     }
                 }
             }
+            const bool childForced = forcedActive && forcedScope[i] != 0
+                && static_cast<float>(n_effective) < SearchParams::forced_playouts(
+                    config.forcedPlayoutsK, edge.prior, static_cast<float>(visits));
 
-            const bool isBetter = rootGumbelEnabled
+            const bool isBetter = childForced != bestForced ? childForced
+                : rootGumbelEnabled
                 ? (gumbelProgress < bestGumbelProgress
                    || (gumbelProgress == bestGumbelProgress
                        && score > bestScore))
@@ -560,6 +602,7 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
                        && (selectedIdx < 0
                            || static_cast<int>(i) < selectedIdx)));
             if (isBetter) {
+                bestForced = childForced;
                 bestScore = score;
                 bestGumbelProgress = gumbelProgress;
                 bestChild = children[i];
@@ -568,9 +611,9 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
             return true;
         };
 
-        if (rootGumbelEnabled) {
+        if (rootGumbelEnabled || epsilonPick) {
             // Sequential-halving scores and visit quotas require considering
-            // every active Gumbel candidate.
+            // every active Gumbel candidate; a random pick ranks them all.
             for (size_t i = 0; i < limit; ++i) {
                 considerChild(i);
             }
@@ -603,7 +646,9 @@ Node::ChildSelection Node::select_child_and_apply_virtual_loss(
                 if (edge.childIdx >= 0
                     && edge.childIdx != preferredIdx
                     && static_cast<size_t>(edge.childIdx) < limit
-                    && considerChild(static_cast<size_t>(edge.childIdx))) {
+                    && considerChild(static_cast<size_t>(edge.childIdx))
+                    // Forced playouts: scan on for an unvisited edge in scope.
+                    && (!forcedActive || bestForced)) {
                     break;
                 }
             }

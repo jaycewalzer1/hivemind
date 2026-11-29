@@ -283,6 +283,56 @@ private:
             parentQ - 1.0f, parentQ + 1.0f);
     }
 
+    // Rank 12 (strength plan 2026-11-28): the exploration multiplier of a
+    // variance-scaled cPUCT. The node's utility stddev is the visit-weighted
+    // spread of its visited children's Q, shrunk toward the prior stddev;
+    // it is compared with the search's running average (config's stats, or
+    // the prior without them), which it then joins. Caller holds nodeMutex
+    // (shared is enough). 1 when the option is off.
+    float variance_cpuct_factor_locked(const SearchParams::RuntimeConfig& config,
+                                      bool record = true) const {
+        if (!config.varianceScaledCpuct) {
+            return 1.0f;
+        }
+        float weight = 0.0f, weightedQ = 0.0f;
+        for (int childIdx : visitedEdges) {
+            if (childIdx < 0 || static_cast<size_t>(childIdx) >= edges.size()) {
+                continue;
+            }
+            const EdgeStats& edge = edges[static_cast<size_t>(childIdx)];
+            const float n = static_cast<float>(edge.visits.load(std::memory_order_relaxed));
+            if (n > 0.0f) {
+                weight += n;
+                weightedQ += n * edge.q.load(std::memory_order_relaxed);
+            }
+        }
+        float spread = 0.0f;
+        if (weight > 0.0f) {
+            const float mean = weightedQ / weight;
+            for (int childIdx : visitedEdges) {
+                if (childIdx < 0 || static_cast<size_t>(childIdx) >= edges.size()) {
+                    continue;
+                }
+                const EdgeStats& edge = edges[static_cast<size_t>(childIdx)];
+                const float n = static_cast<float>(edge.visits.load(std::memory_order_relaxed));
+                if (n > 0.0f) {
+                    const float d = edge.q.load(std::memory_order_relaxed) - mean;
+                    spread += n * d * d;
+                }
+            }
+        }
+        const float prior = SearchParams::VARIANCE_CPUCT_PRIOR_STDEV;
+        const float stdev = std::sqrt(
+            (SearchParams::VARIANCE_CPUCT_PRIOR_WEIGHT * prior * prior + spread)
+            / (SearchParams::VARIANCE_CPUCT_PRIOR_WEIGHT + weight));
+        const float reference = config.utilityStdevStats
+            ? config.utilityStdevStats->reference() : prior;
+        if (record && config.utilityStdevStats && weight > 0.0f) {
+            config.utilityStdevStats->add(stdev);
+        }
+        return SearchParams::variance_cpuct_factor(stdev, reference);
+    }
+
     // An edge's Q as PUCT selection sees it, virtual loss included. Takes the
     // caller's snapshot of visits and virtual loss so Q and U agree.
     static float selection_q(const EdgeStats& edge, uint32_t n, int vl, float fpuQ) {
@@ -323,9 +373,12 @@ private:
         if (next.jointPrior <= 0.0f) {
             return false;
         }
-        const float explorationBase = SearchParams::get_cpuct(
+        float explorationBase = SearchParams::get_cpuct(
             static_cast<float>(visits), config.cpuctInit, config.cpuctBase)
             * std::sqrt(static_cast<float>(visits));
+        if (config.varianceScaledCpuct) {
+            explorationBase *= variance_cpuct_factor_locked(config, false);
+        }
         const float fpuQ = selection_fpu_q_locked(config, visits);
         const bool hasNonLosingAlternative =
             nodeType.load(std::memory_order_relaxed) == NodeType::UNSOLVED
@@ -401,6 +454,8 @@ public:
     };
 
     static inline std::atomic<long> s_liveNodes{0};
+    // Draw counter of the root epsilon-greedy selection (rank 11).
+    static inline std::atomic<uint64_t> s_epsilonDraws{0};
     static long live_count() { return s_liveNodes.load(std::memory_order_relaxed); }
 
     Node(Stockfish::Color teamToPlay) : teamToPlay(teamToPlay) { s_liveNodes.fetch_add(1, std::memory_order_relaxed); }
@@ -1283,6 +1338,46 @@ public:
             return edges[childIdx].prior;
         }
         return 0.0f;
+    }
+
+    /**
+     * Rank 9 (forced playouts): whether generated edge @p childIdx is in
+     * @p scope (SearchParams::FORCED_PLAYOUTS_*). Under PASS_DROP an edge
+     * qualifies if one of its halves (a planned half counting as played)
+     * drops a piece, or passes on a board whose sorted list holds a real
+     * move, so that the pass is a choice (a wait).
+     */
+    bool forced_playout_scope(int childIdx, uint8_t scope) const {
+        std::shared_lock<std::shared_mutex> guard(nodeMutex);
+        return forced_playout_scope_locked(static_cast<size_t>(childIdx), scope,
+                                           boards_with_a_move_locked());
+    }
+    std::array<bool, 2> boards_with_a_move_locked() const {
+        std::array<bool, 2> canMove{false, false};
+        for (int board = 0; board < 2; ++board) {
+            for (Stockfish::Move move : candidateGenerator.sorted_actions(board)) {
+                canMove[board] = canMove[board] || move != Stockfish::MOVE_NONE;
+            }
+        }
+        return canMove;
+    }
+    bool forced_playout_scope_locked(size_t childIdx, uint8_t scope,
+                                     const std::array<bool, 2>& canMove) const {
+        if (scope == SearchParams::FORCED_PLAYOUTS_ALL) {
+            return true;
+        }
+        const JointActionCandidate& action = candidateGenerator.getGenerated(childIdx);
+        for (int board = 0; board < 2; ++board) {
+            Stockfish::Move half = board == 0 ? action.moveA : action.moveB;
+            if (half == Stockfish::MOVE_NONE && candidateGenerator.planned_board() == board) {
+                half = action.planned;
+            }
+            if (half == Stockfish::MOVE_NONE ? canMove[board]
+                                             : Stockfish::type_of(half) == Stockfish::DROP) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

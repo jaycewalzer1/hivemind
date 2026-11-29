@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "Fairy-Stockfish/src/types.h"
 
@@ -899,6 +902,116 @@ constexpr int ROOT_JOINT_POLICY_TOP_K = 32;
 /// Scale applied to the learned residual compatibility score.
 constexpr float JOINT_POLICY_RESIDUAL_SCALE = 1.0f;
 
+// =============================================================================
+// Search options of docs/strength_plan_2026-11-28.md (ranks 11 and 12), all off
+// =============================================================================
+
+/**
+ * Rank 12, variance-scaled cPUCT (KataGo's cpuctUtilityStdevScale, adapted).
+ * With RuntimeConfig::varianceScaledCpuct on, a node's exploration term is
+ * multiplied by 1 + SCALE * (s / s_ref - 1), clamped to [MIN, MAX], where s is
+ * the observed utility stddev at the node: the visit-weighted spread of its
+ * visited children's Q, shrunk toward PRIOR_STDEV with PRIOR_WEIGHT pseudo
+ * visits (KataGo's prior 0.40, weight 2), and s_ref is the running average of
+ * s over the selections of the current search (seeded with PRIOR_STDEV at
+ * PRIOR_SAMPLES pseudo samples; PRIOR_STDEV alone without a running average).
+ * Off by default: then the term is untouched.
+ */
+constexpr float VARIANCE_CPUCT_SCALE = 0.85f;
+constexpr float VARIANCE_CPUCT_PRIOR_STDEV = 0.40f;
+constexpr float VARIANCE_CPUCT_PRIOR_WEIGHT = 2.0f;
+constexpr float VARIANCE_CPUCT_PRIOR_SAMPLES = 16.0f;
+constexpr float VARIANCE_CPUCT_MIN_FACTOR = 0.25f;
+constexpr float VARIANCE_CPUCT_MAX_FACTOR = 4.0f;
+
+/// Running average of the node utility stddevs one search has seen (rank 12).
+/// Owned by the Agent, reset per search; workers update it concurrently.
+struct UtilityStdevStats {
+    std::atomic<float> sum{0.0f};
+    std::atomic<uint32_t> count{0};
+    void reset() {
+        sum.store(0.0f, std::memory_order_relaxed);
+        count.store(0, std::memory_order_relaxed);
+    }
+    float reference() const {
+        return (VARIANCE_CPUCT_PRIOR_STDEV * VARIANCE_CPUCT_PRIOR_SAMPLES
+                + sum.load(std::memory_order_relaxed))
+            / (VARIANCE_CPUCT_PRIOR_SAMPLES
+               + static_cast<float>(count.load(std::memory_order_relaxed)));
+    }
+    void add(float stdev) {
+        float previous = sum.load(std::memory_order_relaxed);
+        while (!sum.compare_exchange_weak(previous, previous + stdev,
+                                          std::memory_order_relaxed,
+                                          std::memory_order_relaxed)) {}
+        count.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+/// The exploration multiplier of rank 12 for stddev @p stdev against @p reference.
+inline float variance_cpuct_factor(float stdev, float reference) {
+    if (!(reference > 0.0f) || !std::isfinite(stdev)) {
+        return 1.0f;
+    }
+    return std::clamp(1.0f + VARIANCE_CPUCT_SCALE * (stdev / reference - 1.0f),
+                      VARIANCE_CPUCT_MIN_FACTOR, VARIANCE_CPUCT_MAX_FACTOR);
+}
+
+/**
+ * Rank 11, enhanced checks adapted to joint two-board actions (CrazyAra's
+ * enhance_checks): at a node's expansion, on each board whose seat moves now
+ * (not a planned half, not a single forced action), every checking move whose
+ * prior is below the threshold is raised to it and that board's priors are
+ * renormalised. A joint action's prior is the product of its halves, so every
+ * joint action holding a check on either board gains, and under progressive
+ * widening it is opened (its first visit) earlier. RuntimeConfig
+ * enhancedChecksThreshold 0 = off (the default); CrazyAra uses 0.1.
+ *
+ * Rank 11, root epsilon-greedy: at the root only (depth 0, not Gumbel), with
+ * probability rootEpsilonGreedy a selection takes a uniformly random
+ * selectable expanded child instead of the PUCT best. 0 = off (the default).
+ */
+constexpr uint64_t EPSILON_GREEDY_SALT = 0x6570736772656479ULL;
+
+/// Rank 11 enhanced checks on one board's priors: a checking move (checks[i]
+/// nonzero) below @p threshold is raised to it, then the priors are
+/// renormalised. Nothing changes when no check is below the threshold.
+/// @return Whether any prior was raised.
+inline bool enhance_check_priors(std::vector<float>& priors,
+                                 const std::vector<uint8_t>& checks,
+                                 float threshold) {
+    if (!(threshold > 0.0f) || priors.size() != checks.size()) {
+        return false;
+    }
+    bool raised = false;
+    for (size_t i = 0; i < priors.size(); ++i) {
+        if (checks[i] && priors[i] < threshold) {
+            priors[i] = threshold;
+            raised = true;
+        }
+    }
+    if (raised) {
+        float total = 0.0f;
+        for (float prior : priors) {
+            total += prior;
+        }
+        if (total > 0.0f) {
+            for (float& prior : priors) {
+                prior /= total;
+            }
+        }
+    }
+    return raised;
+}
+
+/// SplitMix64, the draw of the root epsilon-greedy choice.
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
 struct RuntimeConfig {
     bool submitBeforeBackup = SUBMIT_BEFORE_BACKUP;
     float cpuctInit = CPUCT_INIT;
@@ -935,6 +1048,13 @@ struct RuntimeConfig {
     bool exactEdgeBackup = EXACT_EDGE_BACKUP;
     float qValueWeight = Q_VALUE_WEIGHT;
     float qVetoDelta = Q_VETO_DELTA;
+    // Strength plan rank 9 (docs/strength_plan_2026-11-28.md; KataGo forced
+    // playouts, Wu 2019 sec. 3.1): at the search root (depth 0, not Gumbel),
+    // an expanded edge in forcedPlayoutsEdges' scope with fewer than
+    // forced_playouts(k, P, N) visits is selected before every other edge.
+    // 0 (stock): off. Edges: FORCED_PLAYOUTS_PASS_DROP (0) or _ALL (1).
+    float forcedPlayoutsK = 0.0f;
+    uint8_t forcedPlayoutsEdges = 0;
     float rootDirichletAlpha = 0.0f;
     float rootDirichletEpsilon = 0.0f;
     uint64_t rootNoiseSeed = 0;
@@ -966,6 +1086,13 @@ struct RuntimeConfig {
     float hybridPassPriorWeight = 0.0f;
     int8_t hybridEventBoard = -1;
     uint8_t hybridEventLands = 0;
+    // Strength plan 2026-11-28, ranks 11 and 12 (see above); all off by default.
+    bool varianceScaledCpuct = false;
+    // Running stddev average of this search (rank 12). Agent::run_search sets
+    // it for the workers' copy; null = compare against the fixed prior.
+    UtilityStdevStats* utilityStdevStats = nullptr;
+    float enhancedChecksThreshold = 0.0f;
+    float rootEpsilonGreedy = 0.0f;
 };
 
 /// RuntimeConfig::hybridEventLands: below every root child, below the hybrid sit only, never.
@@ -1002,6 +1129,17 @@ inline int get_allowed_children(int visitCount,
 inline float get_widening_mass_target(int visitCount, float start, float exponent) {
     return 1.0f - (1.0f - start) * std::pow(static_cast<float>(std::max(0, visitCount)) + 1.0f,
                                             -exponent);
+}
+
+/// RuntimeConfig::forcedPlayoutsEdges (rank 9). PASS_DROP: an edge that drops
+/// a piece, or waits on a board that has a move, on either board (the old
+/// stack's PassExploration extended to drops). ALL: every root edge (KataGo).
+constexpr uint8_t FORCED_PLAYOUTS_PASS_DROP = 0;
+constexpr uint8_t FORCED_PLAYOUTS_ALL = 1;
+
+/// KataGo's forced playouts of a root child: n_forced = sqrt(k P N).
+inline float forced_playouts(float k, float prior, float parentVisits) {
+    return std::sqrt(std::max(0.0f, k * prior * parentVisits));
 }
 
 inline bool has_insurmountable_visit_lead(float bestVisits,

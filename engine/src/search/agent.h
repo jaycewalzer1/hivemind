@@ -179,6 +179,10 @@ struct RootEdgeStats {
     int visits = 0;
     float q = 0.0f;  // edge Q from the root team's view
     NodeType childType = NodeType::UNSOLVED;
+    // Rank 9 (policy target pruning): the edge's prior as the root search
+    // used it, and whether it was in the search's forced-playout scope.
+    float prior = 0.0f;
+    bool forcedScope = false;
 };
 
 struct InternalMateProbeStats {
@@ -401,6 +405,9 @@ private:
     HybridReport lastHybrid_;
     uint8_t hybridMask_ = 0;
     float hybridMargin_ = 0.0f;
+    // Rank 12 (VarianceScaledCpuct): the live search's running average of
+    // node utility stddevs, reset at each search that uses it.
+    SearchParams::UtilityStdevStats utilityStdevStats_;
     /** The root child that is the hybrid sit (the action passing on both boards), -1 = none. */
     int hybrid_sit_index() const;
     /**

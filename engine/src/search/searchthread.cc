@@ -1261,6 +1261,23 @@ void SearchThread::collect_batch(SearchBatch& batch, Board& board,
             ctx.boardAOnTurn = true;
         }
 
+        if (runtimeConfig.enhancedChecksThreshold > 0.0f && !ctx.forcedWait) {
+            // Rank 11 enhanced checks: the boards whose seat moves now.
+            for (int boardNumber : {BOARD_A, BOARD_B}) {
+                const vector<Stockfish::Move>& actions =
+                    boardNumber == BOARD_A ? ctx.actionsA : ctx.actionsB;
+                if (boardNumber == ctx.plannedBoard || actions.size() <= 1) {
+                    continue;
+                }
+                vector<uint8_t>& checks = boardNumber == BOARD_A ? ctx.checksA : ctx.checksB;
+                checks.reserve(actions.size());
+                for (Stockfish::Move move : actions) {
+                    checks.push_back(move != Stockfish::MOVE_NONE
+                        && board.gives_check(boardNumber, move) ? 1 : 0);
+                }
+            }
+        }
+
         // Convert board to planes for this batch slot; D3: a forced wait
         // from the team that acts next (its value is negated in process_batch).
         const Stockfish::Color planesTeam =
@@ -1386,6 +1403,14 @@ void SearchThread::process_batch(
                 shape_planned_priors(ctx.plannedBoard == BOARD_A ? priorsA : priorsB,
                                      ctx.plannedBoard == BOARD_A ? ctx.actionsA : ctx.actionsB,
                                      ctx.plannedMates, ctx.time.joint_plan_free_share());
+            }
+
+            if (runtimeConfig.enhancedChecksThreshold > 0.0f) {
+                // Rank 11: checking moves below the threshold raised to it.
+                SearchParams::enhance_check_priors(
+                    priorsA, ctx.checksA, runtimeConfig.enhancedChecksThreshold);
+                SearchParams::enhance_check_priors(
+                    priorsB, ctx.checksB, runtimeConfig.enhancedChecksThreshold);
             }
 
             auto action_factors = [jointFactorRank, jointVocabularySize](

@@ -262,6 +262,10 @@ struct LeafContext {
     vector<uint8_t> handTypesA;
     vector<uint8_t> handTypesB;
     vector<uint8_t> plannedMates;
+    // Rank 11 enhanced checks: per action, whether it gives check (filled
+    // only with RuntimeConfig::enhancedChecksThreshold > 0, else empty).
+    vector<uint8_t> checksA;
+    vector<uint8_t> checksB;
     bool isTerminal;     // True if this is a terminal node (draw/checkmate)
     bool hasEvaluationReservation;
     float terminalValue; // Value to use for terminal nodes

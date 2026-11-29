@@ -493,3 +493,32 @@ TEST_F(UCIOpeningNoiseTest, Wave2bSeatArrivalsReachAWideDurativeClockOnly) {
     EXPECT_EQ(UCIOpeningNoiseTestPeer::clock(uci)->recent_landings(TimeState::SEAT_BB,
                                                                    Stockfish::KNIGHT), 0);
 }
+
+TEST_F(UCIOpeningNoiseTest, StrengthPlanSearchOptionsDefaultOffAndSet) {
+    // docs/strength_plan_2026-11-28.md ranks 4, 11 and 12.
+    UCI uci;
+    const auto defaults = UCIOpeningNoiseTestPeer::current_search_config(uci);
+    EXPECT_FLOAT_EQ(defaults.cpuctBase, SearchParams::CPUCT_BASE);
+    EXPECT_FLOAT_EQ(defaults.fpuReduction, SearchParams::FPU_REDUCTION);
+    EXPECT_EQ(defaults.enableDynamicFpu, SearchParams::ENABLE_DYNAMIC_FPU);
+    EXPECT_FALSE(defaults.varianceScaledCpuct);
+    EXPECT_EQ(defaults.enhancedChecksThreshold, 0.0f);
+    EXPECT_EQ(defaults.rootEpsilonGreedy, 0.0f);
+    set_option(uci, "CPUCTBase", "5000");
+    set_option(uci, "FPUReductionPermille", "250");
+    set_option(uci, "DynamicFPU", "false");
+    set_option(uci, "VarianceScaledCpuct", "true");
+    set_option(uci, "EnhancedChecksPermille", "100");
+    set_option(uci, "RootEpsilonGreedyPermille", "20");
+    const auto config = UCIOpeningNoiseTestPeer::current_search_config(uci);
+    EXPECT_FLOAT_EQ(config.cpuctBase, 5000.0f);
+    EXPECT_FLOAT_EQ(config.fpuReduction, 0.25f);
+    EXPECT_FALSE(config.enableDynamicFpu);
+    EXPECT_TRUE(config.varianceScaledCpuct);
+    EXPECT_FLOAT_EQ(config.enhancedChecksThreshold, 0.1f);
+    EXPECT_FLOAT_EQ(config.rootEpsilonGreedy, 0.02f);
+    set_option(uci, "RootEpsilonGreedyPermille", "5000");
+    EXPECT_FLOAT_EQ(UCIOpeningNoiseTestPeer::current_search_config(uci).rootEpsilonGreedy, 1.0f);
+    set_option(uci, "VarianceScaledCpuct", "maybe");
+    EXPECT_TRUE(UCIOpeningNoiseTestPeer::current_search_config(uci).varianceScaledCpuct);
+}

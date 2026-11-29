@@ -6594,6 +6594,12 @@ JointActionCandidate Agent::run_search(Board& board, const vector<Engine*>& engi
         }
     }
 
+    if (workerConfig.varianceScaledCpuct) {
+        // Rank 12: this search's own running stddev average.
+        utilityStdevStats_.reset();
+        workerConfig.utilityStdevStats = &utilityStdevStats_;
+    }
+
     teamTreeWalked_.clear();
 
     const size_t workerCount = static_cast<size_t>(numThreads) * engines.size();
@@ -8949,6 +8955,12 @@ vector<RootEdgeStats> Agent::root_edge_stats() const {
                          rootNode->get_child(static_cast<int>(index))
                              ? rootNode->get_child(static_cast<int>(index))->get_node_type()
                              : NodeType::UNSOLVED});
+        if (lastRuntimeConfig_.forcedPlayoutsK > 0.0f) {
+            // Rank 9: only read by policy target pruning.
+            stats.back().prior = rootNode->get_child_prior(static_cast<int>(index));
+            stats.back().forcedScope = rootNode->forced_playout_scope(
+                static_cast<int>(index), lastRuntimeConfig_.forcedPlayoutsEdges);
+        }
     }
     return stats;
 }

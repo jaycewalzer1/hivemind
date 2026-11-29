@@ -576,6 +576,34 @@ void UCI::setoption(std::istringstream& is) {
             : name == "PWMassCapPermille" ? searchConfig.pwMassCap : searchConfig.cpuctInit;
         setting = static_cast<float>(permille) / 1000.0f;
         std::cout << "info string " << name << " set to " << permille << std::endl;
+    } else if (name == "CPUCTBase") {
+        // Strength plan 2026-11-28 rank 4: cPUCT = log((N + base + 1) / base) + init.
+        const long long base = std::clamp(std::stoll(value), 1LL, 1000000000LL);
+        searchConfig.cpuctBase = static_cast<float>(base);
+        std::cout << "info string CPUCTBase set to " << base << std::endl;
+    } else if (name == "FPUReductionPermille") {
+        // Rank 4: the dynamic FPU's reduction from the parent's Q.
+        const int permille = std::clamp(std::stoi(value), 0, 10000);
+        searchConfig.fpuReduction = static_cast<float>(permille) / 1000.0f;
+        std::cout << "info string FPUReductionPermille set to " << permille << std::endl;
+    } else if (name == "DynamicFPU" || name == "VarianceScaledCpuct") {
+        // Rank 4 (FPU from the parent's Q, else Q_INIT) and rank 12.
+        if (value == "true" || value == "false") {
+            (name == "DynamicFPU" ? searchConfig.enableDynamicFpu
+                                  : searchConfig.varianceScaledCpuct) = value == "true";
+            std::cout << "info string " << name << " set to " << value << std::endl;
+        }
+    } else if (name == "EnhancedChecksPermille" || name == "RootEpsilonGreedyPermille") {
+        // Rank 11: the check prior floor (0 = off) and the root epsilon (0 = off).
+        const int permille = std::clamp(std::stoi(value), 0, 1000);
+        const bool checks = name == "EnhancedChecksPermille";
+        const float setting = static_cast<float>(permille) / 1000.0f;
+        // Retained nodes hold priors made without (or with) the floor.
+        if (checks && setting != searchConfig.enhancedChecksThreshold && agent) {
+            agent->reset_search_state();
+        }
+        (checks ? searchConfig.enhancedChecksThreshold : searchConfig.rootEpsilonGreedy) = setting;
+        std::cout << "info string " << name << " set to " << permille << std::endl;
     } else if (name == "PWMassNormalize") {
         if (value == "true" || value == "false") {
             searchConfig.pwMassNormalize = value == "true";
@@ -1023,6 +1051,15 @@ void UCI::send_uci_response() {
          << static_cast<int>(SearchParams::POLICY_TEMPERATURE * 1000.0f) << " min 100 max 10000" << endl;
     cout << "option name CPUCTInitPermille type spin default "
          << static_cast<int>(SearchParams::CPUCT_INIT * 1000.0f) << " min 1 max 10000" << endl;
+    cout << "option name CPUCTBase type spin default "
+         << static_cast<long long>(SearchParams::CPUCT_BASE) << " min 1 max 1000000000" << endl;
+    cout << "option name FPUReductionPermille type spin default "
+         << static_cast<int>(SearchParams::FPU_REDUCTION * 1000.0f) << " min 0 max 10000" << endl;
+    cout << "option name DynamicFPU type check default "
+         << (SearchParams::ENABLE_DYNAMIC_FPU ? "true" : "false") << endl;
+    cout << "option name VarianceScaledCpuct type check default false" << endl;
+    cout << "option name EnhancedChecksPermille type spin default 0 min 0 max 1000" << endl;
+    cout << "option name RootEpsilonGreedyPermille type spin default 0 min 0 max 1000" << endl;
     cout << "option name MateProbe type check default "
          << (SearchParams::ENABLE_MATE_PROBE ? "true" : "false") << endl;
     cout << "option name FrozenRace type check default "
