@@ -80,6 +80,15 @@ wave2-hivemind docs/wave2_engine.md "Wave 2d"), off by default:
                        the trigger's wait and clock bounds, the margin a sit
                        must win by and the sit's root prior floor
 
+Time-only run (talisman docs/time_strength_runs.md section 11), off by default:
+
+  --engine-wait-head   true: the engine adds the network's "wait" output to
+                       each board's pass logit (selfplay/reanalyse
+                       --wait-head true, UCI UseWaitHead); a network without
+                       the output plays exactly as without it. Not sent to the
+                       tournament command (it has no such option), so the
+                       100 ms match plays without it
+
 Every option's stock value reproduces v3.0.3, so `STOCK` is the engine with
 none of them. `WAVE2` is the setting the arena and self-play send.
 """
@@ -149,6 +158,7 @@ class Options:
     hybrid_min_clock_ms: int = 3000
     hybrid_margin_permille: int = 20
     hybrid_pass_prior_permille: int = 150
+    wait_head: bool = False
 
     def __post_init__(self):
         if self.sit_plane not in SIT_PLANES:
@@ -233,6 +243,9 @@ class Options:
         for name in ("sit_plane", "sitoff_ms", "fifty_move_draw"):
             if d[name] == getattr(STOCK, name):
                 del d[name]
+        # The wait head likewise (docs/time_strength_runs.md section 11): only when on.
+        if not d["wait_head"]:
+            del d["wait_head"]
         return d
 
 
@@ -294,6 +307,8 @@ def from_args(args):
     for name in ("hybrid_mode", *HYBRID_KNOBS):
         if getattr(args, name, None) is not None:
             changes[name] = getattr(args, name)
+    if getattr(args, "engine_wait_head", None) is not None:
+        changes["wait_head"] = args.engine_wait_head == "true"
     if getattr(args, "real_rules", False):
         # An explicit switch may not put back a rule real bughouse lacks (abbreviated flags reach here resolved).
         back = [f"--{name.replace('_', '-')} {changes[name]}".replace("True", "true").replace("False", "false")
@@ -344,10 +359,27 @@ def add_arguments(parser):
                           ("hybrid_margin_permille", 20), ("hybrid_pass_prior_permille", 150)):
         group.add_argument("--" + knob.replace("_", "-"), type=int, default=None,
                            help=f"Spec v6 knob (default {default}; needs --hybrid-mode gate)")
+    group.add_argument("--engine-wait-head", choices=("true", "false"), default=None,
+                       help="true: the engine adds the network's 'wait' output to the pass logits (selfplay "
+                            "--wait-head true, UCI UseWaitHead; not the 100 ms tournament); a network without the "
+                            "output plays as before (default false; docs/time_strength_runs.md section 11)")
     group.add_argument("--continuity", action="store_true",
                        help="Wave 2c: --team-tree-reuse, --joint-plans, --plan-carry, "
                             "--own-pace-below-root and --blockable-check-not-mate true at once "
                             "(an explicit switch overrides it)")
+
+
+# Engine flags the tournament command does not take (selfplay and reanalyse only).
+NOT_TOURNAMENT = ("--wait-head",)
+
+
+def tournament_args(engine_args):
+    """`engine_args` without the selfplay-only flags (NOT_TOURNAMENT): the tournament command refuses them."""
+    out = []
+    for flag, value in zip(engine_args[::2], engine_args[1::2]):
+        if flag not in NOT_TOURNAMENT:
+            out += [flag, value]
+    return out
 
 
 def missing_engine_options(options, engine_help):

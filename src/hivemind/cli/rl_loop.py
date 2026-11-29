@@ -1385,7 +1385,7 @@ class Loop:
                        *(("--time-model", "clock") if clock == "clock" else ()),
                        *(("--baseline-time-model", "flag") if flag_baseline else ()),
                        *(("--resume", "true") if self.resume_matches else ()),
-                       *self.option("wave2_options").engine_args()]
+                       *wave2.tournament_args(self.option("wave2_options").engine_args())]
             with log.open("a" if self.resume_matches else "w") as stream:
                 process = subprocess.Popen(command, cwd=ENGINE_DIR, stdout=stream, stderr=subprocess.STDOUT)
                 status = None
