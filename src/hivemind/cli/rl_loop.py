@@ -336,7 +336,7 @@ V7_DEFAULTS = {"gate2": False, "gate2_script": None, "gate2_games": 400, "gate2_
                "gate2_rule": "sum", "gate2_min_gain": two_score.DEFAULT_MIN_GAIN,
                "gate2_promote_z": two_score.DEFAULT_PROMOTE_Z, "gate2_sprt_elo0": two_score.SPRT_ELO0,
                "gate2_sprt_elo1": two_score.SPRT_ELO1, "gate2_sprt_alpha": two_score.SPRT_ALPHA,
-               "gate2_sprt_beta": two_score.SPRT_BETA}
+               "gate2_sprt_beta": two_score.SPRT_BETA, "gate2_game_rules": "v3"}
 GATE2_ARMS = "equal free"
 # --gate2-rule: the knobs of each rule other than sum (none of them is read under sum).
 GATE2_RULE_KNOBS = {"equal_first": ("gate2_min_gain", "gate2_promote_z"),
@@ -1451,7 +1451,9 @@ class Loop:
         return {"games": self.option("gate2_games"), "parts": self.option("gate2_parts"),
                 "base_ms": self.option("gate2_base_ms"), "free_k": self.option("gate2_free_k"),
                 "equal_k": self.option("gate2_equal_k"), "seed_base": self.option("gate2_seed_base"),
-                "opp_sit": self.option("gate2_opp_sit"), "arms": GATE2_ARMS.split()}
+                "opp_sit": self.option("gate2_opp_sit"), "arms": GATE2_ARMS.split(),
+                # --gate2-game-rules real: the script's GATE2_RULES=real, which it records only when real
+                **({"rules": "real"} if self.option("gate2_game_rules") == "real" else {})}
 
     def gate2_rule(self):
         """--gate2-rule and its knobs: ("sum", {}) by default, else (rule, {knob: value}) as the markers keep them."""
@@ -1491,7 +1493,7 @@ class Loop:
                "GATE2_BASE_MS": str(settings["base_ms"]), "GATE2_FREE_K": str(settings["free_k"]),
                "GATE2_EQUAL_K": str(settings["equal_k"]), "GATE2_SEED_BASE": str(settings["seed_base"]),
                "GATE2_OPP_SIT": settings["opp_sit"], "GATE2_ARMS": " ".join(arms) if arms else GATE2_ARMS,
-               **(extra_env or {})}
+               **({"GATE2_RULES": settings["rules"]} if "rules" in settings else {}), **(extra_env or {})}
         try:
             result = subprocess.run(["bash", str(script), str(self.runs.parent), label, str(onnx)],
                                     cwd=script.parent.parent, env=env, capture_output=True, text=True)
@@ -2156,6 +2158,7 @@ class Loop:
                     + ("" if self.option("gate2_rule") == "sum" else
                        f", rule {self.option('gate2_rule')} "
                        + " ".join(f"{k} {v:g}" for k, v in self.gate2_rule()[1].items()))
+                    + (", real rules" if self.option("gate2_game_rules") == "real" else "")
                     + ")" if self.option("gate2") else "")
                  + (f", exploiter of {self.option('exploit')} at k {self.option('exploit_k')} (floor "
                     f"{self.option('exploit_floor'):g}, self share {self.option('exploit_self_share'):g})"
@@ -2407,6 +2410,10 @@ def main():
                         help="With --gate2-rule sprt, the false promotion rate (default: %(default)s)")
     parser.add_argument("--gate2-sprt-beta", type=float, default=two_score.SPRT_BETA,
                         help="With --gate2-rule sprt, the missed promotion rate (default: %(default)s)")
+    parser.add_argument("--gate2-game-rules", choices=("v3", "real"), default="v3",
+                        help="With --gate2, the rules the gate's games are played under: the script's GATE2_RULES "
+                             "(real: arena.sim.RULES_REAL, talisman docs/real_rules.md), recorded in settings.json "
+                             "only when real (default: %(default)s)")
     wave2.add_arguments(parser)
     # Spec v7 hooks: --league/--pace (hivemind.league) and --think-* (hivemind.think) add their own flags.
     modules = hook_modules(sys.argv[1:])

@@ -571,3 +571,43 @@ def test_the_gate2_rule_flags_are_checked(monkeypatch, capsys, tmp_path, argv, m
         rl_loop.main()
     assert raised.value.code == 2
     assert message in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- --gate2-game-rules (the games' rules)
+
+def test_real_game_rules_reach_the_script_and_the_settings(tmp_path, monkeypatch):
+    """--gate2-game-rules real: GATE2_RULES=real on every call and "rules" in settings.json, as the script records
+    them (cluster/gate2_match.sh refuses a settings.json without them, so a real-rules gate never ran before)."""
+    world = gate_world(tmp_path, monkeypatch, gate2_game_rules="real")
+    world.loop().run(1, 2)
+    assert {c["env"].get("GATE2_RULES") for c in calls(world)} == {"real"}
+    assert [c["label"] for c in calls(world)] == ["it1-candidate", "it1-incumbent", "it2-candidate"]
+    settings = json.loads((world.root / "gate2" / "settings.json").read_text())
+    assert settings["rules"] == "real"
+    assert done(world, "gate2")["settings"]["rules"] == "real"
+    assert done(world, "gate2")["promoted"] is True
+    assert ", real rules)" in (world.runs / "rl-loop.log").read_text()
+
+
+def test_v3_game_rules_are_the_gate_before_the_flag(tmp_path, monkeypatch, pre_rule):
+    old = gate_world(tmp_path, monkeypatch, module=pre_rule, name="old")
+    old.loop().run(1, 2)
+    new = gate_world(tmp_path, monkeypatch, name="new", gate2_game_rules="v3")
+    new.loop().run(1, 2)
+    assert new.commands == old.commands
+    assert timeless(snapshot(new)) == timeless(snapshot(old))
+    assert all("GATE2_RULES" not in c["env"] for c in calls(new))
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--gate2-game-rules", "real"], "need --gate2"),
+    (["--gate2", "--gate2-game-rules", "fics"], "invalid choice"),
+])
+def test_the_gate2_game_rules_flag_is_checked(monkeypatch, capsys, tmp_path, argv, message):
+    script = gate_script(tmp_path)
+    extra = ["--gate2-script", str(script)] if "--gate2" in argv else []
+    monkeypatch.setattr(sys, "argv", ["rl-loop", *argv, *extra])
+    with pytest.raises(SystemExit) as raised:
+        rl_loop.main()
+    assert raised.value.code == 2
+    assert message in capsys.readouterr().err
