@@ -19,6 +19,7 @@ COMMANDS = {
     "distill-train": ("hivemind.distill.train", "Distil the teacher into a faster policy-value network"),
     "reanalyse": ("hivemind.cli.reanalyse", "Search self-play roots again at a deeper budget (search balance)"),
     "balance": ("hivemind.cli.balance", "Search balance stages: minitrain, score, probe, accounting"),
+    "bpgn": ("hivemind.data.bpgn", "FICS bughouse BPGN games: check them, or convert them to training chunks"),
 }
 
 

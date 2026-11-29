@@ -398,3 +398,12 @@ def test_planes_equal_the_engines_encoder(tmp_path):
             plane = block * width + channel
             np.testing.assert_allclose(ours[:, plane], theirs[:, plane], atol=2e-3,
                                        err_msg=f"block {block} channel {channel}")
+
+
+def test_the_hivemind_cli_dispatches_bpgn(tmp_path, capsys):
+    from hivemind.cli import main as cli_main
+
+    path = tmp_path / "games.bpgn"
+    path.write_text(SAMPLE, encoding="latin-1")
+    assert cli_main(["bpgn", "check", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["accepted"] == 1
