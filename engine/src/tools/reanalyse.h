@@ -24,6 +24,20 @@ class Engine;
  * run made with --team-tree-reuse or --plan-carry cannot be reproduced bit
  * for bit (the fidelity test needs them off).
  *
+ * Real rules (strength plan rank 2, checked 2026-11-29): the TimeState bytes
+ * carry the durative clock and its DurativeConfig (flag loss, own pace below
+ * the root, ...) and sitPlaneAlways_, so they come back exactly. Not in the
+ * state file, and so taken from this command's options, which must be the
+ * run's: the two board rules (--blockable-check-not-mate, --fifty-move-draw;
+ * applied by Wave2GameOptions::apply_board_rules before the replay), the
+ * hybrid knobs, and the rank 9 --forced-playouts-* / --policy-target-pruning.
+ * The Python driver passes the segment marker's wave 2 options; the rank 9
+ * ones it must be given in --engine-extra. With them, a real-rules record
+ * reanalyses to the same root: planes always, and policy and value bit for
+ * bit on a one-search-worker build (test_search_balance.cc,
+ * RealRulesRecordReanalysesToTheSameRoot). With several search workers no
+ * self-play run is reproducible, so only the planes can be compared.
+ *
  * With `sourceFiles` (the run's HDST chunks, in order) the recomputed input
  * planes must equal the source record's on every reanalysed record, and the
  * run reports how many reanalysed records reproduce the source policy and
