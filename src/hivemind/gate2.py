@@ -221,11 +221,12 @@ def _no_pairs(arm, r):
     return None
 
 
-def _free_blocks(result):
+def _free_blocks(result, min_pairs=MIN_PAIRS):
     """The free arm under equal_first and sprt: (blocking reason or None, note or None). It can only block: when it
-    drops, when it is not merged, or when the candidate's own free arm has no pairs (a candidate that cannot play
-    its time policy). The incumbent's alone having 0 pairs (NEW-2: a cached incumbent arm merged with 0 pairs made
-    every later candidate "incomplete") is reported and does not block, since this arm never carries."""
+    drops, when it is not merged, or when the candidate cannot show its time policy: its own free arm has fewer
+    than min_pairs pairs, or fewer than min_pairs of them are shared with an incumbent that has min_pairs. The
+    incumbent's alone being short (NEW-2: a cached incumbent arm merged with 0 pairs made every later candidate
+    "incomplete") is reported and does not block, since this arm never carries."""
     r = result.get(FREE_ARM)
     if r is None:
         return None, None
@@ -238,7 +239,12 @@ def _free_blocks(result):
     if r["drop"]:
         return "drop in free", None
     if not r["complete"]:
-        return None, f"free short ({r['pairs']} of the pairs; no drop)"
+        if r["candidate_pairs"] < min_pairs:
+            return f"incomplete: candidate free {r['candidate_pairs']} of {min_pairs} pairs", None
+        if r["incumbent_pairs"] >= min_pairs:
+            return f"incomplete: free {r['pairs']} of {min_pairs} pairs shared", None
+        return None, (f"free short (incumbent {r['incumbent_pairs']} of {min_pairs} pairs, {r['pairs']} shared; "
+                      "no drop; the free arm only blocks)")
     return None, None
 
 
@@ -257,8 +263,9 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
       equal   merged with pairs on both sides, complete, no drop (the v7 test: d < -margin and d + 1.645 SE < 0),
               and a gain: d - z SE >= min_gain (z = promote_z; the defaults 0 and 0 read d >= 0). The drop test
               alone would let d = -0.019 through; the gain test is what refuses league1 it2 (equal d -0.015).
-      free    blocks if it drops (any number of shared pairs), is not merged, or the candidate's own free arm has 0
-              pairs; never adds to the equal arm's d.
+      free    blocks if it drops (any number of shared pairs), is not merged, or the candidate's own free arm has
+              fewer than min_pairs pairs (or fewer than min_pairs shared with a full incumbent arm); never adds to
+              the equal arm's d.
 
     sprt: Wald's sequential test on the equal arm's paired results, the GSPRT of fishtest (Stockfish) with exact
       constrained maximum-likelihood LLR (llr): each pair both networks finished is one observation
@@ -285,7 +292,7 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
     each = ", ".join(f"{arm} d {_fmt(r['d'])} SE {_fmt(r['se'], '.3f')} over {r['pairs']} pairs"
                      + (f" (no pairs: {' and '.join(r['missing'])})" if r["missing"] else "")
                      for arm, r in result.items())
-    blocked, note = _free_blocks(result)
+    blocked, note = _free_blocks(result, min_pairs)
     if rule == "equal_first":
         d, se = equal["d"], equal["se"]
         d_low = None if d is None else (d if not promote_z else (None if se is None else d - promote_z * se))

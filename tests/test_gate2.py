@@ -252,6 +252,37 @@ def test_a_candidate_or_equal_arm_with_no_pairs_is_named_and_does_not_promote(tm
     assert result["arms"]["free"]["unmerged"] == ["candidate"]
 
 
+
+def test_a_short_or_unshared_candidate_free_arm_blocks_equal_first_and_sprt(tmp_path):
+    # Review 2026-11-28: a free arm merged with a few pairs, or none shared, never blocked unless it dropped.
+    base = [1.0, 0.0] * 100
+    up = table([1.0 if i % 2 and i < 10 else s for i, s in enumerate(base)])
+    strong = table([1.0] * 200)
+    inc = write_net(tmp_path / "i", {"equal": table(base), "free": table(base)})
+    short = write_net(tmp_path / "s", {"equal": up, "free": table(base[:10])})
+    result = gate2.decide(short, inc, rule="equal_first")
+    assert result["arms"]["free"]["drop"] is False and result["arms"]["free"]["candidate_pairs"] == 10
+    assert result["promoted"] is False
+    assert result["reason"].startswith("incomplete: candidate free 10 of 150 pairs [equal_first]")
+    sprt_short = write_net(tmp_path / "ss", {"equal": strong, "free": table(base[:10])})
+    result = gate2.decide(sprt_short, inc, rule="sprt")
+    assert result["rule"]["decision"] == "accept" and result["promoted"] is False
+    assert result["reason"].startswith("incomplete: candidate free 10 of 150 pairs [sprt]")
+    # Both free arms full but on other pairs (part 2 against part 1): 0 shared, blocks.
+    apart = write_net(tmp_path / "a", {"equal": up, "free": table(base, part=2)})
+    result = gate2.decide(apart, inc, rule="equal_first")
+    assert result["arms"]["free"]["pairs"] == 0 and result["promoted"] is False
+    assert result["reason"].startswith("incomplete: free 0 of 150 pairs shared [equal_first]")
+    # The incumbent alone short: reported, does not block (NEW-2); sum is unchanged ("incomplete").
+    inc_short = write_net(tmp_path / "is", {"equal": table(base), "free": table(base[:10])})
+    full = write_net(tmp_path / "f", {"equal": up, "free": table(base)})
+    result = gate2.decide(full, inc_short, rule="equal_first")
+    assert result["promoted"] is True
+    assert result["reason"].endswith("; free short (incumbent 10 of 150 pairs, 10 shared; no drop; the free arm only "
+                                     "blocks)")
+    assert gate2.decide(full, inc_short)["reason"] == "incomplete: free 10 of 150 pairs"
+
+
 # ---------------------------------------------------------------- the SPRT
 
 def test_llr_of_two_outcomes_is_the_binomial_ratio():
