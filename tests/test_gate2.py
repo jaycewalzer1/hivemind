@@ -283,6 +283,22 @@ def test_a_short_or_unshared_candidate_free_arm_blocks_equal_first_and_sprt(tmp_
     assert gate2.decide(full, inc_short)["reason"] == "incomplete: free 10 of 150 pairs"
 
 
+def test_pair_differences_off_the_quarter_grid_are_refused_not_rounded(tmp_path):
+    # Review 2026-11-28: paired_counts moved 0.333 - 0.5 to the 0.375 outcome without a word.
+    assert gate2.off_grid([0.25, -0.5, 0.333 - 0.5, 1.0]) == [pytest.approx(-0.167)]
+    with pytest.raises(ValueError):
+        gate2.paired_counts([0.25, 0.333 - 0.5])
+    test = gate2.sprt([1.0] * 100 + [0.333 - 0.5])
+    assert test["decision"] == "invalid" and test["off_grid"] == 1 and test["llr"] == 0
+    base = [1.0, 0.0] * 100
+    inc = write_net(tmp_path / "i", {"equal": table(base), "free": table(base)})
+    odd = write_net(tmp_path / "o", {"equal": table([1.0] * 199 + [0.333]), "free": table(base)})
+    result = gate2.decide(odd, inc, rule="sprt")
+    assert result["promoted"] is False and result["rule"]["decision"] == "invalid"
+    assert result["reason"].startswith("refused: 1 equal pair differences off the 1/4 grid (not two finished games) "
+                                       "[sprt]")
+
+
 # ---------------------------------------------------------------- the SPRT
 
 def test_llr_of_two_outcomes_is_the_binomial_ratio():

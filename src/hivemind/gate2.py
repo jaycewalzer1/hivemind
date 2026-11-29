@@ -153,8 +153,17 @@ def sprt_bounds(alpha=SPRT_ALPHA, beta=SPRT_BETA):
     return math.log(beta / (1 - alpha)), math.log((1 - beta) / alpha)
 
 
+def off_grid(diffs):
+    """The pair differences that are not multiples of 1/4 (a pair score off 0, 0.25, ..., 1: not two finished games)."""
+    return [d for d in diffs if abs(d * 4 - round(d * 4)) > 1e-9]
+
+
 def paired_counts(diffs):
-    """{z: count} of the paired outcomes z = (1 + d) / 2 of pair differences d (multiples of 1/4: z on 1/8 steps)."""
+    """{z: count} of the paired outcomes z = (1 + d) / 2 of pair differences d (multiples of 1/4: z on 1/8 steps).
+    Raises ValueError for a difference off that grid (off_grid) rather than move it to a neighbouring outcome."""
+    bad = off_grid(diffs)
+    if bad:
+        raise ValueError(f"pair differences {sorted(set(bad))[:5]} are not multiples of 1/4")
     out = {}
     for d in diffs:
         z = round((1 + d) / 2 * 8) / 8
@@ -165,9 +174,15 @@ def paired_counts(diffs):
 def sprt(diffs, elo0=SPRT_ELO0, elo1=SPRT_ELO1, alpha=SPRT_ALPHA, beta=SPRT_BETA):
     """The SPRT on paired differences (candidate minus incumbent pair score): {"llr", "lower", "upper", "decision"
     (accept: H1, reject: H0, continue), "elo0", "elo1", "alpha", "beta", "pairs", "counts"}. The elos are of the
-    paired outcome z, E z = 0.5 + d / 2: H1 elo1 10 is d = 2 logistic(10) - 1 = +0.029."""
-    counts = paired_counts(diffs)
+    paired outcome z, E z = 0.5 + d / 2: H1 elo1 10 is d = 2 logistic(10) - 1 = +0.029. Differences off the 1/4 grid
+    are not tested: decision "invalid", llr 0, and "off_grid" their number (never a promotion)."""
     lower, upper = sprt_bounds(alpha, beta)
+    bad = off_grid(diffs)
+    if bad:
+        return {"llr": 0.0, "lower": round(lower, 6), "upper": round(upper, 6), "decision": "invalid",
+                "elo0": elo0, "elo1": elo1, "alpha": alpha, "beta": beta, "pairs": len(diffs), "counts": {},
+                "off_grid": len(bad)}
+    counts = paired_counts(diffs)
     value = llr(counts, elo0, elo1) if diffs else 0.0
     decision = "accept" if value >= upper else "reject" if value <= lower else "continue"
     return {"llr": round(value, 6), "lower": round(lower, 6), "upper": round(upper, 6), "decision": decision,
@@ -273,7 +288,8 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
       H0 E z = logistic(elo0), H1 E z = logistic(elo1), bounds log(beta / (1 - alpha)) and log((1 - beta) / alpha).
       accept (LLR >= upper) promotes unless the free arm blocks (as equal_first); reject and continue do not: the
       gate plays a fixed number of games, so a test still undecided at the end is not a promotion. min_pairs does
-      not apply to this rule (the test's error rates hold at any stopping point); margin is reported only.
+      not apply to the equal arm here (the test's error rates hold at any stopping point), only to the free arm's
+      block; margin is reported only. Pair differences off the 1/4 grid are refused (sprt: "invalid").
 
     Under equal_first and sprt an arm whose network has no pairs is named, never scored: the equal arm then cannot
     promote ("missing: incumbent equal merged with 0 pairs ..."), the free arm as in equal_first (NEW-2)."""
@@ -315,6 +331,8 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
         why = _no_pairs(EQUAL_ARM, equal)
         if why is None and not diffs:
             why = "incomplete: equal 0 shared pairs"
+        if why is None and test["decision"] == "invalid":
+            why = f"refused: {test['off_grid']} equal pair differences off the 1/4 grid (not two finished games)"
         if why is None and test["decision"] != "accept":
             why = (f"SPRT {test['decision']}" + (" (undecided at the gate's last game)"
                                                 if test["decision"] == "continue" else " (H0)"))
