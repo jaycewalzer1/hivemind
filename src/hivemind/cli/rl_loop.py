@@ -137,6 +137,7 @@ import time
 
 from hivemind import exploit
 from hivemind import gate2 as two_score
+from hivemind import time_strength
 from hivemind import wave2
 from hivemind.cli import selfplay, train
 from hivemind.constants import NUM_WIDE_CHANNELS
@@ -1266,7 +1267,8 @@ class Loop:
                                         extra=(["--arrivals-weight", str(self.option("arrivals_weight"))]
                                                if self.option("wide") else [])
                                         + [str(a) for a in (balance or {}).get("trainer_args") or []]
-                                        + self.think_trainer_args())
+                                        + self.think_trainer_args()
+                                        + time_strength.trainer_args(self.args))
         with log.open("w") as stream:
             if subprocess.run(command, cwd=PROJECT_ROOT, stdout=stream, stderr=subprocess.STDOUT,
                               env={**os.environ, **train.TRAINING_ENV}).returncode:
@@ -1283,6 +1285,9 @@ class Loop:
                                         "main_mix": self.main_mix()}
         if self.option("think_on"):
             marker["think_trainer_args"] = self.think_trainer_args()
+        if time_strength.active(self.args):
+            # talisman docs/time_strength_runs.md (--train-heads, --wait-head, --kl-anchor-*).
+            marker["heads_trainer_args"] = time_strength.trainer_args(self.args)
         self.mark("train", marker)
         self.archive(self.n, *replays)
         if not self.args.keep_selfplay:
@@ -2424,6 +2429,7 @@ def main():
             module.add_arguments(parser)
             module_dests[name] = [action.dest for action in parser._actions if action.dest not in before]
     exploit.add_arguments(parser)  # spec v8: --exploit* (hivemind.exploit, standard library)
+    time_strength.add_arguments(parser)  # --train-heads, --wait-head, --kl-anchor-* (docs/time_strength_runs.md)
     args = parser.parse_args()
     try:
         args.wave2_options = wave2.from_args(args)
@@ -2433,6 +2439,7 @@ def main():
         if module is not None:
             module.validate(args, parser)
     exploit.validate(args, parser)
+    time_strength.validate(args, parser)
     args.league_on = modules["league"] is not None and bool(modules["league"].active(args))
     args.think_on = modules["think"] is not None and any(
         getattr(args, dest) != parser.get_default(dest) for dest in module_dests.get("think", ()))

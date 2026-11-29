@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from hivemind.architectures.twin_board import (
     STEM_WEIGHT,
     TWIN_BOARD_SIZES,
+    extra_outputs,
     get_twin_board_model,
     load_twin_board_checkpoint,
 )
@@ -38,7 +39,7 @@ from hivemind.constants import NUM_CLOCKED_CHANNELS_PER_BOARD, NUM_WIDE_CHANNELS
 from hivemind.paths import PROJECT_ROOT
 
 
-TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "think_gain")
+TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "think_gain", "wait", "kl_anchor")
 # Wave 2b arrivals loss: per piece type P, N, B, R, Q, the same in all four
 # pockets; a lost queen in a partner's pocket matters most.
 ARRIVALS_TYPE_WEIGHTS = (1.0, 2.0, 2.0, 2.0, 4.0)
@@ -59,6 +60,131 @@ def think_gain_loss(logits, target, mask):
     mask = mask.float()
     count = mask.sum(1)
     return (bce * mask).sum(1) / count.clamp_min(1), count
+
+
+# talisman docs/time_strength_runs.md: --train-heads, the wait head and the KL
+# anchor. The pass is entry 0 of each board's policy (the engine's
+# get_fast_policy_index; the map's 64 "pass" entries resolve to index 0).
+PASS_INDEX = 0
+TRAIN_HEADS = ("all", "strength", "time")
+# Parameters --train-heads time trains and --train-heads strength freezes.
+TIME_HEADS = ("wait_head.", "think_gain_head.")
+# Terms --train-heads time leaves at weight 0 (their parameters are frozen).
+STRENGTH_TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "kl_anchor")
+
+
+class Heads:
+    """What the trainer's loss adds to today's (None in _loss_rows: nothing).
+
+    mode: --train-heads ("all", "strength": the policy loss over non-pass
+    actions only, "time"); wait: train the wait head's term; anchor: the KL
+    anchor network (frozen, eval) or None, and `anchor_narrow` when it reads
+    the 78 narrow planes of wide inputs."""
+
+    def __init__(self, mode="all", wait=False, anchor=None, anchor_narrow=False):
+        self.mode, self.wait, self.anchor, self.anchor_narrow = mode, wait, anchor, anchor_narrow
+
+
+def non_pass_targets(target, legal, mask):
+    """One board's (target, legal, mask) with the pass taken out: its target
+    entry zeroed and the rest renormalised, the pass not legal, so the softmax
+    and the loss are over the moves alone and the pass-vs-move split is not
+    learned. Rows whose search put every visit on the pass, or with no legal
+    move but the pass, are masked out (all-legal, like rows not on turn)."""
+    legal = legal.clone()
+    legal[:, PASS_INDEX] = False
+    target = target.clone()
+    target[:, PASS_INDEX] = 0
+    mass = target.sum(1, keepdim=True)
+    mask = mask & (mass.squeeze(1) > 0) & legal.any(1)
+    legal[~mask] = True
+    return target / mass.clamp_min(1e-8), legal, mask
+
+
+def pass_logit(logits, legal, mask):
+    """(z [B], valid [B]): z = the pass logit minus the logsumexp of the legal
+    non-pass logits, so sigmoid(z) is P(pass) of the legal softmax and
+    sigmoid(z + w) is P(pass) after the engine adds w to the pass logit.
+    valid: on turn, the pass legal and at least one legal move besides it."""
+    logits = logits.float()
+    moves = legal.clone()
+    moves[:, PASS_INDEX] = False
+    valid = mask & legal[:, PASS_INDEX] & moves.any(1)
+    rest = torch.logsumexp(logits.masked_fill(~moves, float("-inf")), dim=1)
+    return torch.where(valid, logits[:, PASS_INDEX] - rest, 0.0), valid
+
+
+def wait_loss(offsets, policy_logits, policy_targets):
+    """The wait head's term. Label per board on turn: the target's pass entry,
+    the share of root visits on joint actions whose component on that board is
+    the pass (the engine's per-board search policy is that marginal). The
+    prediction is sigmoid(z + w), z from the policy head (detached: this term
+    trains the wait head only) and w the head's offset. Per row: (mean BCE
+    over its valid boards, number of valid boards)."""
+    losses, valids = [], []
+    for board, (logits, (target, legal, mask)) in enumerate(zip(policy_logits, policy_targets)):
+        z, valid = pass_logit(logits, legal, mask)
+        label = target[:, PASS_INDEX].float().clamp(0, 1)
+        losses.append(F.binary_cross_entropy_with_logits(z.detach() + offsets[:, board].float(), label,
+                                                         reduction="none"))
+        valids.append(valid.float())
+    loss, valid = torch.stack(losses, 1), torch.stack(valids, 1)
+    count = valid.sum(1)
+    return (loss * valid).sum(1) / count.clamp_min(1), count
+
+
+def kl_anchor_loss(policy_logits, anchor_logits, policy_targets):
+    """KL(pi_theta || pi_anchor) per row, over each board's legal actions (the
+    caller passes non_pass_targets under --train-heads strength), boards on
+    turn only. Per row: (mean KL over its boards on turn, their number)."""
+    losses, valids = [], []
+    for logits, anchor, (_, legal, mask) in zip(policy_logits, anchor_logits, policy_targets):
+        log_p = F.log_softmax(logits.float().masked_fill(~legal, float("-inf")), dim=1)
+        log_q = F.log_softmax(anchor.float().masked_fill(~legal, float("-inf")), dim=1)
+        losses.append(torch.where(legal, log_p.exp() * (log_p - log_q), 0.0).sum(1))
+        valids.append(mask.float())
+    loss, valid = torch.stack(losses, 1), torch.stack(valids, 1)
+    count = valid.sum(1)
+    return (loss * valid).sum(1) / count.clamp_min(1), count
+
+
+def freeze_for(model, mode):
+    """--train-heads: requires_grad off for what the mode does not train
+    (strength: the wait and think_gain heads; time: everything else), and
+    under time the frozen modules in eval mode, so their BatchNorm statistics
+    stay as they are too. "all" changes nothing."""
+    if mode == "all":
+        return
+    for name, parameter in model.named_parameters():
+        trains = name.startswith(TIME_HEADS)
+        parameter.requires_grad_(trains if mode == "time" else not trains)
+    model._train_heads = mode
+    resume_training(model)
+
+
+def resume_training(model):
+    """model.train(), keeping --train-heads time's frozen modules in eval."""
+    model.train()
+    if getattr(model, "_train_heads", "all") == "time":
+        for name, child in model.named_children():
+            if name + "." not in TIME_HEADS:
+                child.eval()
+
+
+def head_weights(weights, mode, wait_weight):
+    """The loss weights under --train-heads (a copy): the wait term at
+    wait_weight on search rows (its label is root visits) and 0 on raw rows;
+    strength: the wait and think_gain terms 0; time: everything else 0."""
+    out = {}
+    for source, table in weights.items():
+        table = dict(table)
+        table["wait"] = wait_weight if source == "search" else 0.0
+        for name in list(table):
+            if (mode == "time" and name in STRENGTH_TERMS) or (mode == "strength" and name in ("wait",
+                                                                                               "think_gain")):
+                table[name] = 0.0
+        out[source] = table
+    return out
 
 
 def layout(model):
@@ -99,14 +225,19 @@ def wdl_target(batch, q_blend=0.0):
     return torch.where(q_blend_rows(batch).unsqueeze(1), blended, outcome)
 
 
-def _loss_rows(model, batch, q_blend=0.0):
+def _loss_rows(model, batch, q_blend=0.0, heads=None):
     """Loss numerators and target masks before normalization. `q_blend` mixes
-    root Q into the WDL target (wdl_target); 0 is the outcome alone."""
+    root Q into the WDL target (wdl_target); 0 is the outcome alone. `heads`
+    (Heads) adds --train-heads strength's non-pass policy, the wait term and
+    the KL anchor; None is today's loss."""
     outputs = model(batch["planes"])
     value, (policy_a, policy_b), _, wdl_logits, plys = outputs[:5]
     per_row = {}
-    for name, logits, (target, legal, mask) in (("policy_a", policy_a, batch["policy"][0]),
-                                                ("policy_b", policy_b, batch["policy"][1])):
+    policies = batch["policy"]
+    if heads is not None and heads.mode == "strength":
+        policies = [non_pass_targets(*policy) for policy in policies]
+    for name, logits, (target, legal, mask) in (("policy_a", policy_a, policies[0]),
+                                                ("policy_b", policy_b, policies[1])):
         # The engine softmaxes over legal moves and the pass only; so does the loss.
         log_probs = F.log_softmax(logits.float().masked_fill(~legal, float("-inf")), dim=1)
         per_row[name] = (-torch.where(legal, target * log_probs, 0.0).sum(1), mask.float())
@@ -121,6 +252,16 @@ def _loss_rows(model, batch, q_blend=0.0):
     if getattr(model, "think_gain_head", None) is not None and "think_gain" in batch:
         # The think_gain head is always the last output.
         per_row["think_gain"] = think_gain_loss(outputs[-1], batch["think_gain"], batch["has_think_gain"])
+    if heads is not None and heads.wait and getattr(model, "wait_head", None) is not None:
+        per_row["wait"] = wait_loss(extra_outputs(model, outputs)["wait"], (policy_a, policy_b), batch["policy"])
+    if heads is not None and heads.anchor is not None:
+        planes = batch["planes"]
+        if heads.anchor_narrow:
+            from hivemind.wide import narrow_inputs
+            planes = narrow_inputs(planes)
+        with torch.no_grad():
+            anchor_a, anchor_b = heads.anchor(planes)[1]
+        per_row["kl_anchor"] = kl_anchor_loss((policy_a, policy_b), (anchor_a, anchor_b), policies)
     return per_row, (value, policy_a, policy_b)
 
 
@@ -131,16 +272,17 @@ def _source_masks(batch, weights):
     return ((None, torch.ones_like(source, dtype=torch.bool)),)
 
 
-def losses(model, batch, weights, q_blend=0.0):
+def losses(model, batch, weights, q_blend=0.0, heads=None):
     """Normalize each term within its source, then add fixed source weights.
 
     Flat weights retain a single mean over all applicable rows. Unlabelled
     games contribute to neither WDL nor moves-left. `q_blend` (training only,
     --search-q-blend) blends root Q into the search rows' WDL target; the
     validation metrics (evaluate) keep the outcome target, so runs with
-    different lambdas report comparable losses.
+    different lambdas report comparable losses. `heads`: _loss_rows.
     """
-    per_row, outputs = _loss_rows(model, batch, q_blend)
+    per_row, outputs = (_loss_rows(model, batch, q_blend, heads=heads) if heads is not None
+                        else _loss_rows(model, batch, q_blend))
     total, terms = 0.0, {}
     for name, (loss, valid) in per_row.items():
         for source, mask in _source_masks(batch, weights):
@@ -152,7 +294,7 @@ def losses(model, batch, weights, q_blend=0.0):
 
 
 @torch.no_grad()
-def evaluate(model, dataset, weights, batch_size=2048):
+def evaluate(model, dataset, weights, batch_size=2048, heads=None):
     model.eval()
     sums, counts, count = {}, {}, 0
     agree = [0, 0]
@@ -162,7 +304,8 @@ def evaluate(model, dataset, weights, batch_size=2048):
         index = torch.arange(start, min(start + batch_size, len(dataset)), device=dataset.device)
         batch = dataset.batch(index)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dataset.device.type == "cuda"):
-            per_row, (value, policy_a, policy_b) = _loss_rows(model, batch)
+            per_row, (value, policy_a, policy_b) = (_loss_rows(model, batch, heads=heads) if heads is not None
+                                                    else _loss_rows(model, batch))
         for name, (loss, valid) in per_row.items():
             for source, mask in _source_masks(batch, weights):
                 key = (source, name)
@@ -178,7 +321,7 @@ def evaluate(model, dataset, weights, batch_size=2048):
             teacher_best = target.argmax(1)
             agree[board] += int(((student_best == teacher_best) & mask).sum())
             rows[board] += int(mask.sum())
-    model.train()
+    resume_training(model)
     metrics = {}
     total = 0.0
     for name in TERMS:
@@ -198,18 +341,22 @@ def evaluate(model, dataset, weights, batch_size=2048):
 
 # The arrivals head (wave 2b) and the think_gain head (spec v7) start from
 # zero, so they train at the heads' rate.
-HEADS = ("policy_head.", "value_head.", "arrivals_head.", "think_gain_head.")
+HEADS = ("policy_head.", "value_head.", "arrivals_head.", "think_gain_head.", "wait_head.")
 
 
 def parameter_groups(model, lr, trunk_lr=None):
     """AdamW parameter groups: one at `lr`, or the trunk at `trunk_lr` and
-    the heads at `lr`. The LR schedule scales every group alike."""
+    the heads at `lr`. The LR schedule scales every group alike.
+    Frozen parameters (requires_grad off, --train-heads) are left out, so
+    they get neither steps nor weight decay."""
     if trunk_lr is None:
-        return [{"params": list(model.parameters()), "lr": lr}]
+        return [{"params": [p for p in model.parameters() if p.requires_grad], "lr": lr}]
     heads, trunk = [], []
     for name, parameter in model.named_parameters():
-        (heads if name.startswith(HEADS) else trunk).append(parameter)
-    return [{"params": trunk, "lr": trunk_lr, "name": "trunk"}, {"params": heads, "lr": lr, "name": "heads"}]
+        if parameter.requires_grad:
+            (heads if name.startswith(HEADS) else trunk).append(parameter)
+    groups = [{"params": trunk, "lr": trunk_lr, "name": "trunk"}, {"params": heads, "lr": lr, "name": "heads"}]
+    return [group for group in groups if group["params"]]
 
 
 class NewInputRate:
@@ -223,7 +370,7 @@ class NewInputRate:
     def __init__(self, model, lr, trunk_lr):
         weight = dict(model.named_parameters()).get(STEM_WEIGHT)
         self.active = (trunk_lr is not None and trunk_lr > 0 and lr != trunk_lr and weight is not None
-                       and weight.shape[1] == NUM_WIDE_CHANNELS_PER_BOARD)
+                       and weight.shape[1] == NUM_WIDE_CHANNELS_PER_BOARD and weight.requires_grad)
         self.weight = weight
         self.ratio = lr / trunk_lr if self.active else 1.0
         self.before = None
@@ -326,6 +473,26 @@ def main():
                         help="Spec v7: weight of the think_gain loss (masked BCE on rows labelled by "
                              "hivemind.think labels, think_labels.npz next to the chunks). Above 0, a "
                              "network without the head gets a fresh one (p = 1/3). 0 (default): off")
+    group = parser.add_argument_group("time / strength runs (talisman docs/time_strength_runs.md)")
+    group.add_argument("--train-heads", choices=TRAIN_HEADS, default="all",
+                       help="all (default): everything trains, as before; strength: trunk, policy and value "
+                            "train, the policy loss over non-pass actions only (the pass-vs-move split is not "
+                            "learned), the wait and think_gain heads frozen; time: only the wait and think_gain "
+                            "heads train (the rest frozen, out of the optimizer and weight decay)")
+    group.add_argument("--wait-head", action="store_true",
+                       help="Add a fresh wait head (offsets 0: no change) to a network without one")
+    group.add_argument("--wait-weight", type=float, default=None,
+                       help="Weight of the wait term on search rows, for a network with a wait head "
+                            "(default 1.0; 0 under --train-heads strength)")
+    group.add_argument("--think-timing", action="store_true",
+                       help="The think_gain head reads the timing planes too (a spec v7 head gets zero "
+                            "weights for them: same logits); with --think-weight > 0 a fresh head has them")
+    group.add_argument("--kl-anchor-weight", type=float, default=0.0,
+                       help="Add W * KL(pi_theta || pi_anchor) on every batch (strength plan rank 3), over "
+                            "legal actions (non-pass ones under --train-heads strength). 0 (default): off")
+    group.add_argument("--kl-anchor-model", type=Path, default=None,
+                       help="The anchor's training checkpoint (default: twin-s-clock-it13's, "
+                            "hivemind.network.DESTINATIONS['clock-it13-checkpoint'])")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-compile", action="store_true",
                         help="Skip torch.compile of the residual blocks (about 1.5x slower)")
@@ -336,6 +503,14 @@ def main():
         parser.error("--search-q-blend must be in [0, 1]")
     if args.think_weight < 0:
         parser.error("--think-weight must be >= 0")
+    if args.wait_weight is not None and args.wait_weight < 0:
+        parser.error("--wait-weight must be >= 0")
+    if args.kl_anchor_weight < 0:
+        parser.error("--kl-anchor-weight must be >= 0")
+    if args.kl_anchor_model is not None and not args.kl_anchor_weight:
+        parser.error("--kl-anchor-model needs --kl-anchor-weight > 0")
+    if args.kl_anchor_weight and args.train_heads == "time":
+        parser.error("--kl-anchor-weight trains the policy: not with --train-heads time")
 
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -388,16 +563,56 @@ def main():
         # A network from before the clock planes starts reading them with
         # zero weights, computing exactly what it did until training moves them.
         # --think-weight > 0 adds a fresh think_gain head to a network without one.
-        model, size, variant = load_twin_board_checkpoint(args.init, wide=True if args.wide else None,
-                                                          think_gain=True if args.think_weight > 0 else None)
+        model, size, variant = load_twin_board_checkpoint(
+            args.init, wide=True if args.wide else None, think_gain=True if args.think_weight > 0 else None,
+            **({"think_gain_timing": True} if args.think_timing else {}),
+            **({"wait_head": True} if args.wait_head else {}))
         print(f"starting from {args.init} ({size}, {variant})", flush=True)
     else:
         if args.wide:
             variant.update(planes_per_board=NUM_WIDE_CHANNELS_PER_BOARD, arrivals=True)
         if args.think_weight > 0:
             variant.update(think_gain=True)
+            if args.think_timing:
+                variant.update(think_gain_timing=True)
+        if args.wait_head:
+            variant.update(wait_head=True)
         model = get_twin_board_model(size, **variant)
     planes_layout = layout(model)
+    heads = None
+    has_wait = getattr(model, "wait_head", None) is not None
+    if args.train_heads == "time" and not has_wait and getattr(model, "think_gain_head", None) is None:
+        parser.error("--train-heads time needs a wait or think_gain head (--wait-head, --think-weight > 0)")
+    if args.train_heads != "all" or has_wait or args.kl_anchor_weight:
+        wait_weight = 1.0 if args.wait_weight is None else args.wait_weight
+        weights = head_weights(weights, args.train_heads, wait_weight)
+        for table in weights.values():
+            table["kl_anchor"] = 0.0 if args.train_heads == "time" else args.kl_anchor_weight
+        anchor, anchor_narrow = None, False
+        if args.kl_anchor_weight:
+            from hivemind.network import DESTINATIONS
+            source = args.kl_anchor_model or DESTINATIONS["clock-it13-checkpoint"]
+            if not Path(source).is_file():
+                raise SystemExit(f"--kl-anchor-weight: no anchor checkpoint at {source}")
+            anchor = load_twin_board_checkpoint(source, think_gain=False, wait_head=False)[0].eval()
+            for parameter in anchor.parameters():
+                parameter.requires_grad_(False)
+            if anchor.planes_per_board != model.planes_per_board:
+                if not (anchor.planes_per_board == NUM_CLOCKED_CHANNELS_PER_BOARD
+                        and model.planes_per_board == NUM_WIDE_CHANNELS_PER_BOARD):
+                    raise SystemExit(f"--kl-anchor-model reads {anchor.planes_per_board} planes per board, "
+                                     f"the network {model.planes_per_board}")
+                anchor_narrow = True
+            print(f"KL anchor {source} at weight {args.kl_anchor_weight}"
+                  + (" (on the narrow planes of the wide inputs)" if anchor_narrow else ""), flush=True)
+        heads = Heads(args.train_heads, wait=has_wait and args.train_heads != "strength", anchor=anchor,
+                      anchor_narrow=anchor_narrow)
+        freeze_for(model, args.train_heads)
+        print(f"train heads {args.train_heads}: "
+              f"{sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.4f}M of "
+              f"{sum(p.numel() for p in model.parameters()) / 1e6:.4f}M parameters train"
+              + (f", wait weight {wait_weight}" if heads.wait else ""), flush=True)
+    head_kwargs = {"heads": heads} if heads is not None else {}
 
     def read(path):
         return read_chunk(path, layout=planes_layout)
@@ -453,6 +668,8 @@ def main():
               f"{replay_rows}/{args.batch_size} of each batch", flush=True)
 
     model = model.to(device)
+    if heads is not None and heads.anchor is not None:
+        heads.anchor = heads.anchor.to(device)
     if device.type == "cuda" and not args.no_compile:
         # In place, so state_dict keys are unchanged. The whole model does not
         # compile (its heads return views of shared tensors).
@@ -479,8 +696,8 @@ def main():
         batch = next_batch()
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             # Lambda 0 makes the same call as before the flag existed.
-            total, _, _ = (losses(model, batch, weights, q_blend=args.search_q_blend)
-                           if args.search_q_blend else losses(model, batch, weights))
+            total, _, _ = (losses(model, batch, weights, q_blend=args.search_q_blend, **head_kwargs)
+                           if args.search_q_blend else losses(model, batch, weights, **head_kwargs))
         optimizer.zero_grad(set_to_none=True)
         total.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -490,14 +707,15 @@ def main():
         schedule.step()
 
         if step % args.eval_every == 0 or step == total_steps:
-            metrics = (evaluate(model, val, weights, batch_size=args.eval_batch_size)
+            metrics = (evaluate(model, val, weights, batch_size=args.eval_batch_size, **head_kwargs)
                        if val is not None else {})
             if train_probe is not None:
-                probe = evaluate(model, train_probe, weights, batch_size=args.eval_batch_size)
+                probe = evaluate(model, train_probe, weights, batch_size=args.eval_batch_size, **head_kwargs)
                 metrics.update(train_loss=probe["loss"], train_top1_a=probe["top1_a"],
                                train_value_mae=probe["value_mae"])
             if search_val is not None:
-                search_metrics = evaluate(model, search_val, weights, batch_size=args.eval_batch_size)
+                search_metrics = evaluate(model, search_val, weights, batch_size=args.eval_batch_size,
+                                          **head_kwargs)
                 metrics.update({f"search_{k}": v for k, v in search_metrics.items()})
                 # Self-play-only runs select exclusively on their own targets.
                 # Mixed runs retain the fixed sum of source validation losses.
@@ -528,12 +746,16 @@ ARRIVALS_OUTPUT = "arrivals"
 # Spec v7: a network with the think_gain head adds this output last (after
 # arrivals): [batch, 2] logits, boards A and B.
 THINK_GAIN_OUTPUT = "think_gain"
+# talisman docs/time_strength_runs.md: a network with the wait head adds this
+# output after arrivals and before think_gain: [batch, 2], boards A and B, the
+# offset the engine adds to that board's pass logit (pi_a / pi_b index 0).
+WAIT_OUTPUT = "wait"
 
 
 def export(out, size, checkpoint_name="best.pt", path=None, fp32_path=None):
     """ONNX export with the teacher's inputs and outputs (value, pi_a, pi_b,
-    wdl_out, moves_left, arrivals for a wide network, think_gain for a network
-    with that head); FP16 weights with
+    wdl_out, moves_left, arrivals for a wide network, wait and think_gain for
+    a network with those heads); FP16 weights with
     FP32 inputs and outputs, plus an all-FP32 copy at `fp32_path` if given."""
     import onnx
     from onnxruntime.transformers.float16 import convert_float_to_float16
@@ -544,6 +766,7 @@ def export(out, size, checkpoint_name="best.pt", path=None, fp32_path=None):
     model, size, _ = load_twin_board_checkpoint(out / checkpoint_name)
     model.eval()
     names = (OUTPUT_NAMES + ((ARRIVALS_OUTPUT,) if model.arrivals_head is not None else ())
+             + ((WAIT_OUTPUT,) if getattr(model, "wait_head", None) is not None else ())
              + ((THINK_GAIN_OUTPUT,) if getattr(model, "think_gain_head", None) is not None else ()))
     path = Path(path) if path else out / f"distill-{size}-v3.0.onnx"
     torch.onnx.export(model, (torch.ones(1, 2 * model.planes_per_board, 8, 8),), str(path),

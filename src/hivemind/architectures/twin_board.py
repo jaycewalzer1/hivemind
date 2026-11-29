@@ -171,12 +171,20 @@ class _ThinkGainHead(Module):
     board's give that board's logit through the same weights, so swapping the
     boards swaps the two logits. The last layer's weights start at zero and
     its bias at -ln 2: p = 1/3 on every position, which the time policy reads
-    as scale 1.0, so a fresh head changes nothing until it trains."""
+    as scale 1.0, so a fresh head changes nothing until it trains.
+
+    `timing` > 0 (variant think_gain_timing, talisman docs/time_strength_runs.md):
+    the head also reads both boards' timing values (timing_values) through
+    its own first-layer weights `timing_input` (no bias), added to the first
+    layer's output before the ReLU. They start at zero, so a spec v7 head
+    given them computes exactly what it did (adding 0.0 is exact). timing 0
+    is the original head, parameter for parameter."""
 
     INITIAL_BIAS = -math.log(2.0)
 
-    def __init__(self, channels, hidden=64):
+    def __init__(self, channels, hidden=64, timing=0):
         super().__init__()
+        self.timing = timing
         self.body = Sequential(
             nn.Linear(2 * channels, hidden),
             nn.ReLU(),
@@ -184,10 +192,62 @@ class _ThinkGainHead(Module):
         )
         nn.init.zeros_(self.body[-1].weight)
         nn.init.constant_(self.body[-1].bias, self.INITIAL_BIAS)
+        if timing:
+            self.timing_input = nn.Linear(2 * timing, hidden, bias=False)
+            nn.init.zeros_(self.timing_input.weight)
 
-    def forward(self, x, batch_size):
+    def forward(self, x, batch_size, timing=None):
         pooled = x.mean(dim=(2, 3))
-        per_board = self.body(torch.cat((pooled, _swap_boards(pooled, batch_size)), dim=1))
+        features = torch.cat((pooled, _swap_boards(pooled, batch_size)), dim=1)
+        if not self.timing:
+            per_board = self.body(features)
+        else:
+            hidden = self.body[0](features) + self.timing_input(
+                torch.cat((timing, _swap_boards(timing, batch_size)), dim=1))
+            per_board = self.body[2](self.body[1](hidden))
+        return torch.cat((per_board[:batch_size], per_board[batch_size:]), dim=1)
+
+
+def timing_values(stacked):
+    """Per board row of the stacked input [2B, planes, 8, 8]: the values of
+    its constant timing planes, every plane after the 37 board planes (lead
+    and speed; on a wide network also the 26 extras of
+    hivemind.domain.wide_planes: seat clocks, thinking time, pocket presence,
+    recent landings), as [2B, planes - 37]. Those planes are constant over
+    the squares, so the mean is the value."""
+    return stacked[:, NUM_BUGHOUSE_CHANNELS_PER_BOARD:].mean(dim=(2, 3))
+
+
+class _WaitHead(Module):
+    """talisman docs/time_strength_runs.md: per board, an additive offset to
+    the pass logit of that board's policy (two values [A, B]).
+
+    The engine adds the offset to the pass entry (index 0) of pi_a / pi_b
+    before its softmax, so it moves P(wait) on that board and leaves the
+    ratios between moves as they are. Each board's input is its pooled trunk
+    features, the other board's, its own timing values and the other
+    board's, through the same weights, so swapping the boards swaps the two
+    offsets. It reads the timing planes directly, so it learns with the trunk
+    frozen. The last layer starts at zero: a fresh head says 0 everywhere,
+    which is no change."""
+
+    def __init__(self, channels, timing, hidden=64):
+        super().__init__()
+        self.timing = timing
+        self.body = Sequential(
+            nn.Linear(2 * channels + 2 * timing, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, 1),
+        )
+        nn.init.zeros_(self.body[-1].weight)
+        nn.init.zeros_(self.body[-1].bias)
+
+    def forward(self, x, batch_size, timing):
+        pooled = x.mean(dim=(2, 3))
+        features = (pooled, _swap_boards(pooled, batch_size))
+        if self.timing:
+            features += (timing, _swap_boards(timing, batch_size))
+        per_board = self.body(torch.cat(features, dim=1))
         return torch.cat((per_board[:batch_size], per_board[batch_size:]), dim=1)
 
 
@@ -234,6 +294,11 @@ class TwinBoardNet(Module):
         a sixth output
     :param think_gain: add spec v7's think_gain head (two logits [A, B]);
         forward returns it last, after arrivals when both are present
+    :param think_gain_timing: the think_gain head also reads the timing
+        planes (talisman docs/time_strength_runs.md); off is the spec v7 head
+    :param wait_head: add the wait head (two pass-logit offsets [A, B]);
+        forward returns it after arrivals and before think_gain, so
+        think_gain stays the last output
     """
 
     def __init__(self, channels=192, channels_operating=384, kernels=(3,) * 10,
@@ -242,7 +307,7 @@ class TwinBoardNet(Module):
                  value_fc_size=256, se_every=4, mid_attention=False, value_diff=False,
                  block="bottleneck", attention_style="full",
                  planes_per_board=NUM_CLOCKED_CHANNELS_PER_BOARD, arrivals=False,
-                 think_gain=False):
+                 think_gain=False, think_gain_timing=False, wait_head=False):
         super().__init__()
         planes = self.planes_per_board = planes_per_board
         self.stem = _Stem(channels=channels, nb_input_channels=planes)
@@ -279,14 +344,18 @@ class TwinBoardNet(Module):
             "relu", False, planes,
             use_wdl=True, use_plys_to_end=True)
         self.arrivals_head = _ArrivalsHead(channels) if arrivals else None
-        self.think_gain_head = _ThinkGainHead(channels) if think_gain else None
+        timing = planes - NUM_BUGHOUSE_CHANNELS_PER_BOARD
+        self.think_gain_head = (_ThinkGainHead(channels, timing=timing if think_gain_timing else 0)
+                                if think_gain else None)
+        self.wait_head = _WaitHead(channels, timing) if wait_head else None
         # The exporter reads these.
         self.joint_policy_rank = 0
 
     def forward(self, x):
         batch_size = x.shape[0]
         board_a, board_b = x.split(self.planes_per_board, dim=1)
-        out = self.stem(torch.cat((board_a, board_b), dim=0))
+        stacked = torch.cat((board_a, board_b), dim=0)
+        out = self.stem(stacked)
         for index, block in enumerate(self.blocks):
             out = block(out)
             if index in self.exchange_after:
@@ -309,9 +378,25 @@ class TwinBoardNet(Module):
         outputs = (value, (policy_a, policy_b), auxiliary, wdl, plys)
         if self.arrivals_head is not None:
             outputs += (self.arrivals_head(out, batch_size),)
+        timing = (timing_values(stacked) if self.wait_head is not None
+                  or (self.think_gain_head is not None and self.think_gain_head.timing) else None)
+        if self.wait_head is not None:
+            outputs += (self.wait_head(out, batch_size, timing),)
         if self.think_gain_head is not None:
-            outputs += (self.think_gain_head(out, batch_size),)
+            outputs += (self.think_gain_head(out, batch_size, timing),)
         return outputs
+
+
+EXTRA_OUTPUTS = ("arrivals", "wait", "think_gain")
+
+
+def extra_outputs(model, outputs):
+    """{name: tensor} of the optional outputs after the first five, in their
+    order: arrivals, wait, think_gain (each only when the model has it)."""
+    heads = (getattr(model, "arrivals_head", None), getattr(model, "wait_head", None),
+             getattr(model, "think_gain_head", None))
+    names = [name for name, head in zip(EXTRA_OUTPUTS, heads) if head is not None]
+    return dict(zip(names, outputs[5:]))
 
 
 TWIN_BOARD_SIZES = {
@@ -326,7 +411,7 @@ def get_twin_board_model(size="twin-m", mid_attention=False, value_diff=False,
                          block="bottleneck", attention_style="full", se_every=4,
                          channels=None, blocks=None, attention_dim=None,
                          planes_per_board=NUM_CLOCKED_CHANNELS_PER_BOARD, arrivals=False,
-                         think_gain=False):
+                         think_gain=False, think_gain_timing=False, wait_head=False):
     """A named size, optionally overriding its shape (channels, blocks,
     attention_dim) and design options. Dense blocks use 3x3 kernels only."""
     base_channels, operating, base_blocks, base_attention = TWIN_BOARD_SIZES[size]
@@ -343,10 +428,12 @@ def get_twin_board_model(size="twin-m", mid_attention=False, value_diff=False,
                         mid_attention=mid_attention, value_diff=value_diff, se_every=se_every,
                         block=block, attention_style=attention_style,
                         planes_per_board=planes_per_board, arrivals=arrivals,
-                        think_gain=think_gain)
+                        think_gain=think_gain, think_gain_timing=think_gain_timing,
+                        wait_head=wait_head)
 
 
 STEM_WEIGHT = "stem.body.0.weight"
+THINK_TIMING_WEIGHT = "think_gain_head.timing_input.weight"
 
 
 def widen_to_clock_planes(state_dict):
@@ -378,7 +465,8 @@ def widen_to_wide_planes(state_dict):
     return {**state_dict, STEM_WEIGHT: torch.cat((weight, padding), dim=1)}
 
 
-def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_gain=None):
+def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_gain=None,
+                               think_gain_timing=None, wait_head=None):
     """The network in a training checkpoint (a path or a loaded dict), widened
     to the clock planes when it predates them, with its size and variant. The
     returned variant records the widened input, so saving it keeps the shape.
@@ -390,7 +478,15 @@ def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_
     `think_gain=True` adds a fresh think_gain head (spec v7) to a checkpoint
     without one; every other output is unchanged and the head says p = 1/3. A
     checkpoint with the head keeps it unless `think_gain=False`, which drops
-    it. None keeps what the checkpoint has."""
+    it. None keeps what the checkpoint has.
+
+    talisman docs/time_strength_runs.md: `think_gain_timing=True` gives the
+    think_gain head the timing inputs; a spec v7 head gets zero weights for
+    them, so its logits are unchanged bit for bit (False on such a head is refused, it
+    would lose them). `wait_head=True` adds a fresh wait head (offsets 0, no
+    change), False drops one, None keeps what the checkpoint has. Neither key
+    is written into the variant while off, so other variants stay as they
+    were."""
     if not isinstance(checkpoint, dict):
         checkpoint = torch.load(checkpoint, map_location=map_location)
     size = checkpoint["size"]
@@ -408,10 +504,26 @@ def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_
     if not variant.get("think_gain"):
         variant.pop("think_gain", None)
         state = {key: value for key, value in state.items() if not key.startswith("think_gain_head.")}
+    if think_gain_timing is not None:
+        variant["think_gain_timing"] = think_gain_timing
+    if not variant.get("think_gain") or not variant.get("think_gain_timing"):
+        if variant.get("think_gain") and THINK_TIMING_WEIGHT in state:
+            raise ValueError("this checkpoint's think_gain head reads the timing planes: "
+                             "think_gain_timing=False would drop its weights")
+        variant.pop("think_gain_timing", None)
+        state = {key: value for key, value in state.items() if key != THINK_TIMING_WEIGHT}
+    # A spec v7 head given the timing inputs: its timing_input weights are
+    # missing and keep their zero initialisation, so its logits are unchanged.
+    if wait_head is not None:
+        variant["wait_head"] = wait_head
+    if not variant.get("wait_head"):
+        variant.pop("wait_head", None)
+        state = {key: value for key, value in state.items() if not key.startswith("wait_head.")}
     model = get_twin_board_model(size, **variant)
     missing, unexpected = model.load_state_dict(state, strict=False)
-    # Only a freshly added arrivals or think_gain head may be missing.
-    if unexpected or any(not key.startswith(("arrivals_head.", "think_gain_head.")) for key in missing):
+    # Only a freshly added arrivals, wait or think_gain head may be missing.
+    if unexpected or any(not key.startswith(("arrivals_head.", "think_gain_head.", "wait_head."))
+                         for key in missing):
         raise RuntimeError(f"checkpoint does not fit {size} {variant}: missing {missing}, "
                            f"unexpected {unexpected}")
     return model, size, variant
