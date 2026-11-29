@@ -3,6 +3,7 @@
 #include <map>
 #include <random>
 
+#include "common/globals.h"
 #include "tools/seat_clock_game.h"
 
 // Wave 2 self-play plumbing: the selfplay/tournament options and the
@@ -383,6 +384,8 @@ TEST(SeatClockGame, SitoffZeroLetsBothSeatsSitUntilAFlag) {
 }
 
 TEST(SeatClockGame, FiftyMoveDrawOptionReachesTheBoardAndItsCopies) {
+    // A Board needs Fairy-Stockfish's tables; ctest runs this test in a process of its own.
+    init_fairy_stockfish();
     Wave2GameOptions options = exact(wave2_options());
     Board board;
     options.apply_board_rules(board);
