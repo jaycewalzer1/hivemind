@@ -326,6 +326,82 @@ TEST_F(Wave2bTest, TheSeatClockGameLogsCapturesIntoThePartnersPocket) {
     EXPECT_FALSE(game.search_clock(BLACK, sides, event.seats).wide_timing());
 }
 
+TEST_F(Wave2bTest, RealRulesPaceGameFillsTheWidePlanes) {
+    // rl-loop --real-rules --pace --wide (talisman docs/real_rules.md): the
+    // durative tree on seat clocks with pace mode's costs. Pace mode was
+    // built on the hybrid (durative tree off, whose v3 clock has no wide
+    // timing); here the wide planes must be filled and the root budget is
+    // the paced cost.
+    Wave2GameOptions options;
+    options.durativeTree = true;
+    options.sitGate = false;
+    options.sitPlaneAlways = true;
+    options.sitoffMs = 0;
+    options.flagLoss = true;
+    options.instantTransfer = false;
+    options.blockableCheckNotMate = true;
+    options.fiftyMoveDraw = false;
+    options.baseMix = {{60000, 1.0}};
+    options.minMoveMs = 100;
+    options.lagMaxMs = 0;
+    options.paceJitter = 0.0;
+    SeatClockGame::Start start;
+    start.baseMs = 60000;
+    // The white team is 10 s behind on both boards.
+    start.clocksMs[AW] = 50000;
+    start.clocksMs[BW] = 50000;
+    start.clocksMs[AB] = 60000;
+    start.clocksMs[BB] = 60000;
+    start.moveTimesMs = {500, 500, 500, 500};
+    SeatClockGame game(options, start);
+    game.set_wide_inputs(true);
+    game.apply_pace({110.0, 220.0});
+    std::array<Stockfish::Color, 2> sides{WHITE, WHITE};
+    SeatClockGame::Event event = game.next(sides);
+    ASSERT_EQ(event.type, SeatClockGame::EventType::DECIDE);
+    ASSERT_TRUE(event.seats[AW]);
+    std::mt19937_64 random(5);
+    EXPECT_EQ(game.plan_pace_cost(AW, 110.0, 1.0, random), 455);  // 50000 / 110
+    TimeState clock = game.search_clock(WHITE, sides, event.seats);
+    ASSERT_TRUE(clock.wide_timing());
+    EXPECT_EQ(clock.action_time_ms(AW, true), 455);
+    EXPECT_EQ(clock.action_time_ms(AB), 273);  // the other team's pace: 60000 / 220
+    EXPECT_EQ(clock.seat_clock_ms(AW), 50000);
+    EXPECT_EQ(clock.seat_clock_ms(BB), 60000);
+    // Behind on the clock and still free to wait, and told so.
+    EXPECT_TRUE(clock.can_sit(WHITE));
+    EXPECT_TRUE(clock.sit_plane_right(WHITE));
+    Board board;
+    auto x = extras_of(board, WHITE, clock);
+    EXPECT_FLOAT_EQ(x[0], 50000.0f / 300000.0f);   // ours on A
+    EXPECT_FLOAT_EQ(x[2], 60000.0f / 300000.0f);   // theirs on A
+    game.commit_move(AW);
+    event = game.next(sides);
+    ASSERT_EQ(event.type, SeatClockGame::EventType::DECIDE);
+    ASSERT_TRUE(event.seats[BW]);
+    game.plan_pace_cost(BW, 110.0, 1.0, random);
+    game.commit_pass(BW, sides);
+    event = game.next(sides);
+    ASSERT_EQ(event.type, SeatClockGame::EventType::LAND);
+    ASSERT_TRUE(event.seats[AW]);
+    game.landed(AW, true, Stockfish::BISHOP);
+    sides = {BLACK, WHITE};
+    event = game.next(sides);
+    ASSERT_EQ(event.type, SeatClockGame::EventType::DECIDE);
+    ASSERT_TRUE(event.seats[AB]);
+    EXPECT_EQ(game.plan_pace_cost(AB, 220.0, 1.0, random), 273);
+    clock = game.search_clock(BLACK, sides, event.seats);
+    ASSERT_TRUE(clock.wide_timing());
+    EXPECT_EQ(clock.action_time_ms(AB, true), 273);
+    EXPECT_EQ(clock.recent_landings(BB, Stockfish::BISHOP), 1);
+    EXPECT_EQ(clock.board_elapsed_ms(0), 0);
+    EXPECT_EQ(clock.board_elapsed_ms(1), static_cast<int32_t>(game.now_ms()));
+    x = extras_of(board, BLACK, clock);
+    // From the black team (Ab, Bw): Bb's bishop is "theirs on B", recent landings 1/2.
+    EXPECT_EQ(std::vector<float>(x.data() + PER + 21, x.data() + PER + 26),
+              (std::vector<float>{0, 0, 0.5f, 0, 0}));
+}
+
 // ---- the engine: narrow or wide by input width ------------------------------
 
 #if defined(HIVEMIND_BACKEND_ONNXRUNTIME)
@@ -567,6 +643,71 @@ TEST_F(Wave2bTest, SelfPlayWritesThinkingTimesRecentLandingsAndArrivalLabels) {
     EXPECT_GT(rows, 0);
     GTEST_LOG_(INFO) << rows << " rows, " << recent << " recent and " << arrivals
                      << " arriving pieces counted";
+    std::error_code ignored;
+    std::filesystem::remove_all(output, ignored);
+}
+
+TEST_F(Wave2bTest, RealRulesPaceSelfPlayOnAWideNetwork) {
+    // rl-loop --real-rules --pace --wide end to end in the engine: the
+    // paced costs as in pace mode, the wide columns and the pace columns
+    // in seat_clocks.tsv, and no sit-off (real rules have none).
+    Engine engine(0, 1);
+    ASSERT_TRUE(engine.loadNetwork(data_file("wide_probe.onnx").string(), ""));
+    const std::filesystem::path output = std::filesystem::temp_directory_path()
+        / ("hivemind_wave2b_real_pace_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    SelfPlayConfig config;
+    config.games = 2;
+    config.nodes = 16;
+    config.maxMacroPlies = 120;
+    config.batchSize = 1;
+    config.seed = 13;
+    config.outputDirectory = output;
+    config.writeTrainingChunks = false;
+    config.rawPolicyMeanMacroPlies = 0.0;
+    config.resignThreshold = 1.0f;
+    config.fairyStockfishMateNodes = 0;
+    config.clockModel = true;
+    config.pace.kMin = 80;
+    config.pace.kMax = 400;
+    config.pace.minNodes = 4;
+    config.pace.maxNodes = 64;
+    Wave2GameOptions& w = config.wave2;
+    w.durativeTree = true;
+    w.sitGate = false;
+    w.sitPlaneAlways = true;
+    w.sitoffMs = 0;
+    w.flagLoss = true;
+    w.instantTransfer = false;
+    w.blockableCheckNotMate = true;
+    w.fiftyMoveDraw = false;
+    w.baseMix = {{8000, 1.0}};
+    w.seatMoveTimes = true;
+    w.paceJitter = 0.0;
+    w.lagMaxMs = 0;
+    std::vector<SearchObservation> seen;
+    config.searchObserver = [&seen](const SearchObservation& s) { seen.push_back(s); };
+    testing::internal::CaptureStdout();
+    ASSERT_EQ(run_selfplay({&engine}, config), 0);
+    const std::string out = testing::internal::GetCapturedStdout();
+    ASSERT_FALSE(seen.empty());
+    for (const SearchObservation& s : seen) {
+        EXPECT_GE(s.k, 80.0);
+        EXPECT_LE(s.k, 400.0);
+        for (int seat = 0; seat < 4; ++seat) {
+            if (s.deciding[seat]) {
+                const int32_t paced = static_cast<int32_t>(std::llround(s.clocksMs[seat] / s.k));
+                EXPECT_EQ(s.plannedMs[seat], std::max<int32_t>(w.minMoveMs, paced));
+            }
+        }
+    }
+    EXPECT_EQ(out.find("sitoff_adjudicated"), std::string::npos);
+    std::ifstream stream(output / "seat_clocks.tsv");
+    std::string header;
+    std::getline(stream, header);
+    EXPECT_NE(header.find("\tboard_elapsed_a\t"), std::string::npos);
+    EXPECT_NE(header.find("\tarrivals_theirs_b_q\t"), std::string::npos);
+    EXPECT_NE(header.find("\tk_team\tthink_scale"), std::string::npos);
     std::error_code ignored;
     std::filesystem::remove_all(output, ignored);
 }
