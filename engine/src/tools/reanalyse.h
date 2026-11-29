@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "tools/seat_clock_game.h"
+#include "tools/selfplay_forced.h"
 
 class Engine;
 
@@ -55,6 +56,9 @@ struct ReanalyseConfig {
     uint64_t fairyStockfishMateNodes = 0;
     bool rootScans = true;
     Wave2GameOptions wave2;
+    // Rank 9: the source run's --forced-playouts-* and
+    // --policy-target-pruning (not in the state file: pass the same ones).
+    ForcedPlayouts forced;
     size_t chunkPositions = 250'000;
     size_t gamesPerBatch = 64;
 };

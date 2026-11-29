@@ -247,6 +247,7 @@ GameOutput reanalyse_game(const ReanalyseConfig& config, size_t runNodes, const 
         options.search.rootDirichletEpsilon = config.replayNoise
             ? state.epsilon : (config.dirichlet ? config.dirichletEpsilon : 0.0f);
         options.search.rootNoiseSeed = state.noiseSeed;
+        config.forced.apply(options.search);  // rank 9, off by default
         if (state.clockSet) {
             options.clock = state.clock;
         }
@@ -271,6 +272,10 @@ GameOutput reanalyse_game(const ReanalyseConfig& config, size_t runNodes, const 
             edges = hybrid_policy_edges(edges, agent.root_type(), choice, agent.certified_choice());
         } else {
             edges = selfplay_policy_edges(edges, agent.root_type(), choice, agent.certified_choice());
+        }
+        if (config.forced.active() && config.forced.pruning_on()) {
+            edges = prune_policy_target(edges, config.forced.k, options.search.cpuctInit,
+                                        options.search.cpuctBase, visits);
         }
         distill::Record record;
         board_to_planes(root, planes.data(), team, state.clock);

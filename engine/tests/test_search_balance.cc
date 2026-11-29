@@ -12,10 +12,14 @@
 
 #include "common/globals.h"
 #include "common/utils.h"
+#include "environment/board.h"
 #include "nn/engine.h"
+#include "search/agent.h"
 #include "tools/distill_data.h"
 #include "tools/reanalyse.h"
 #include "tools/selfplay.h"
+#include "tools/selfplay_forced.h"
+#include "tools/selfplay_policy.h"
 
 // docs/search_balance.md section 6: the playout cap (deep / fast searches in
 // self-play), the state dump and `reanalyse`.
@@ -136,6 +140,102 @@ TEST(PlayoutCap, RecordsWithoutPolicyRoundTrip) {
     EXPECT_EQ(read[1].value, -0.5f);
     EXPECT_EQ(read[1].wdl[0], 1.0f);
     EXPECT_EQ(read[2].policy[1].size(), 2u);
+}
+
+// Strength plan rank 9: forced playouts and policy target pruning.
+
+TEST(ForcedPlayouts, OffByDefaultAndValidated) {
+    ForcedPlayouts forced;
+    EXPECT_FALSE(forced.active());
+    EXPECT_FALSE(forced.pruning_on());
+    SearchParams::RuntimeConfig search;
+    forced.apply(search);
+    EXPECT_EQ(search.forcedPlayoutsK, 0.0f);
+    EXPECT_EQ(search.forcedPlayoutsEdges, SearchParams::FORCED_PLAYOUTS_PASS_DROP);
+    EXPECT_NO_THROW(forced.validate());
+    EXPECT_EQ(SelfPlayConfig{}.forced.k, 0.0f);
+    EXPECT_EQ(ReanalyseConfig{}.forced.k, 0.0f);
+
+    ASSERT_TRUE(forced.parse("--forced-playouts-k", "2"));
+    EXPECT_TRUE(forced.active());
+    EXPECT_TRUE(forced.pruning_on());  // follows k unless set
+    ASSERT_TRUE(forced.parse("--policy-target-pruning", "false"));
+    EXPECT_FALSE(forced.pruning_on());
+    ASSERT_TRUE(forced.parse("--forced-playouts-edges", "all"));
+    forced.apply(search);
+    EXPECT_EQ(search.forcedPlayoutsK, 2.0f);
+    EXPECT_EQ(search.forcedPlayoutsEdges, SearchParams::FORCED_PLAYOUTS_ALL);
+    EXPECT_NO_THROW(forced.validate());
+    EXPECT_FALSE(forced.parse("--nodes", "8"));
+    EXPECT_THROW(forced.parse("--forced-playouts-edges", "drops"), std::invalid_argument);
+    EXPECT_THROW(forced.parse("--policy-target-pruning", "maybe"), std::invalid_argument);
+
+    ForcedPlayouts pruneAlone;
+    pruneAlone.pruning = 1;
+    EXPECT_THROW(pruneAlone.validate(), std::invalid_argument);
+    ForcedPlayouts edgesAlone;
+    edgesAlone.edges = SearchParams::FORCED_PLAYOUTS_ALL;
+    EXPECT_THROW(edgesAlone.validate(), std::invalid_argument);
+    ForcedPlayouts negative;
+    negative.k = -1.0f;
+    EXPECT_THROW(negative.validate(), std::invalid_argument);
+}
+
+RootEdgeStats forced_edge(int visits, float q, float prior, bool scope,
+                          NodeType type = NodeType::UNSOLVED) {
+    RootEdgeStats edge;
+    edge.visits = visits;
+    edge.q = q;
+    edge.prior = prior;
+    edge.forcedScope = scope;
+    edge.childType = type;
+    return edge;
+}
+
+TEST(ForcedPlayouts, PolicyTargetPruningFollowsKataGo) {
+    const float k = 2.0f;
+    const float init = SearchParams::CPUCT_INIT;
+    const float base = SearchParams::CPUCT_BASE;
+    std::vector<RootEdgeStats> edges = {
+        forced_edge(300, 0.10f, 0.40f, false),  // c*
+        forced_edge(40, -0.30f, 0.05f, true),   // a forced drop that turned out bad
+        forced_edge(40, -0.30f, 0.05f, false),  // the same edge out of scope
+        forced_edge(2, -0.50f, 0.01f, true),    // reduced to <= 1: pruned
+        forced_edge(30, -0.30f, 0.05f, true, NodeType::LOSS),  // solved: kept
+        forced_edge(0, 0.0f, 0.20f, true),      // unvisited: stays 0
+    };
+    uint64_t rootVisits = 0;
+    for (const RootEdgeStats& edge : edges) {
+        rootVisits += static_cast<uint64_t>(edge.visits);
+    }
+    const std::vector<RootEdgeStats> pruned = prune_policy_target(edges, k, init, base, rootVisits);
+    ASSERT_EQ(pruned.size(), edges.size());
+    EXPECT_EQ(pruned[0].visits, 300);
+    EXPECT_EQ(pruned[2].visits, 40);
+    EXPECT_EQ(pruned[3].visits, 0);
+    EXPECT_EQ(pruned[4].visits, 30);
+    EXPECT_EQ(pruned[5].visits, 0);
+    // Edge 1 loses floor(sqrt(k P N)) visits, unless its PUCT would reach c*'s.
+    const float n = static_cast<float>(rootVisits);
+    const float explore = SearchParams::get_cpuct(n, init, base) * std::sqrt(n);
+    const float bestPuct = 0.10f + explore * 0.40f / 301.0f;
+    const int forced = static_cast<int>(std::floor(std::sqrt(k * 0.05f * n)));
+    const int floorVisits = static_cast<int>(std::floor(explore * 0.05f / (bestPuct + 0.30f) - 1.0f)) + 1;
+    EXPECT_EQ(pruned[1].visits, std::max(40 - forced, floorVisits));
+    EXPECT_LT(pruned[1].visits, 40);
+    EXPECT_LT(-0.30f + explore * 0.05f / (1.0f + pruned[1].visits), bestPuct);
+    // An edge whose PUCT already beats c*'s keeps every visit.
+    std::vector<RootEdgeStats> close = {forced_edge(100, 0.0f, 0.10f, false),
+                                        forced_edge(90, 0.05f, 0.60f, true)};
+    EXPECT_EQ(prune_policy_target(close, k, init, base, 190)[1].visits, 90);
+    // k = 0 and a single edge are the identity.
+    EXPECT_EQ(prune_policy_target(edges, 0.0f, init, base, rootVisits)[1].visits, 40);
+    EXPECT_EQ(prune_policy_target({edges[1]}, k, init, base, 40)[0].visits, 40);
+}
+
+TEST(ForcedPlayouts, QValueRatioIsTheOnlyAcceptedValue) {
+    // main refuses any other --q-value-ratio: the flag was never read.
+    EXPECT_EQ(SelfPlayConfig{}.qValueRatio, Q_VALUE_RATIO_UNUSED);
 }
 
 #if defined(HIVEMIND_BACKEND_ONNXRUNTIME)
@@ -332,6 +432,262 @@ TEST_F(SearchBalanceSelfPlay, ReanalyseAtDeeperBudgetSelectsAShare) {
     for (const distill::Record& record : read_dir(root / "deep", "reanalyse_")) {
         EXPECT_FALSE(record.policy[0].empty() && record.policy[1].empty());
     }
+}
+
+// Strength plan rank 2: reanalyse fidelity under real bughouse rules
+// (docs/real_rules.md; wave2.REAL_RULES): durative tree, no sit gate, sit
+// plane always, no sit-off adjudication, flag loss, drop-blockable checks
+// never mate, no fifty-move draw. The clock (TimeState, with its durative
+// config and sitPlaneAlways_) comes back from the dumped bytes; the two board
+// rules come from the wave 2 options reanalyse is given, which must be the
+// run's (the state file does not record them).
+bool same_policy_record(const distill::Record& a, const distill::Record& b) {
+    for (int board = 0; board < 2; ++board) {
+        if (a.policy[board].size() != b.policy[board].size()) {
+            return false;
+        }
+        for (size_t index = 0; index < a.policy[board].size(); ++index) {
+            if (a.policy[board][index].index != b.policy[board][index].index
+                || a.policy[board][index].probability != b.policy[board][index].probability) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+SelfPlayConfig real_rules(SelfPlayConfig c) {
+    Wave2GameOptions& w = c.wave2;
+    w.hybrid.mode = HybridMode::OFF;  // the hybrid needs the v3 tree
+    w.durativeTree = true;
+    w.sitGate = false;
+    w.sitPlaneAlways = true;
+    w.sitoffMs = 0;
+    w.flagLoss = true;
+    w.blockableCheckNotMate = true;
+    w.fiftyMoveDraw = false;
+    w.validate();
+    return c;
+}
+
+void expect_reanalysis_reproduces(const std::filesystem::path& root, const SelfPlayConfig& source,
+                                  const std::string& name, Engine& engine) {
+    const std::vector<distill::Record> b = read_dir(source.distillOutputDirectory, "search_");
+    ASSERT_FALSE(b.empty());
+    ReanalyseConfig re;
+    re.statesFile = source.recordStateOutput;
+    re.outputDirectory = root / name;
+    re.replayNoise = true;
+    re.nodes = 0;
+    re.wave2 = source.wave2;
+    re.forced = source.forced;
+    re.rootScans = false;
+    for (const auto& entry : std::filesystem::directory_iterator(source.distillOutputDirectory)) {
+        if (entry.path().extension() == ".dst") {
+            re.sourceFiles.push_back(entry.path());
+        }
+    }
+    std::sort(re.sourceFiles.begin(), re.sourceFiles.end());
+    testing::internal::CaptureStdout();
+    ASSERT_EQ(run_reanalyse({&engine}, re), 0);  // throws on any plane mismatch
+    testing::internal::GetCapturedStdout();
+    const std::string summary = read_file(root / name / "reanalyse.json");
+    EXPECT_EQ(json_count(summary, "reanalysed"), b.size());
+    EXPECT_EQ(json_count(summary, "planes_equal"), b.size());
+    if (SearchParams::NUM_SEARCH_THREADS == 1) {
+        // The same root: every record's policy and value, not only 99%. With
+        // several search workers neither run is reproducible (the selfplay
+        // agents use them all), so only the restored root (planes, above) is
+        // checked there.
+        EXPECT_EQ(json_count(summary, "policy_and_value_equal"), b.size()) << summary;
+    }
+}
+
+TEST_F(SearchBalanceSelfPlay, RealRulesRecordReanalysesToTheSameRoot) {
+    SelfPlayConfig c = real_rules(config("real", 2));
+    c.recordStateOutput = root / "real.jsonl";
+    testing::internal::CaptureStdout();
+    ASSERT_EQ(run_selfplay({engine.get()}, c), 0);
+    testing::internal::GetCapturedStdout();
+    expect_reanalysis_reproduces(root, c, "real_reanalysed", *engine);
+}
+
+TEST_F(SearchBalanceSelfPlay, ForcedPlayoutRunReanalysesToTheSameRootAndPrunes) {
+    SelfPlayConfig c = real_rules(config("forced", 2));
+    c.forced.k = 16.0f;
+    c.forced.edges = SearchParams::FORCED_PLAYOUTS_ALL;
+    c.recordStateOutput = root / "forced.jsonl";
+    SelfPlayConfig unpruned = c;
+    unpruned.forced.pruning = 0;
+    unpruned.outputDirectory = root / "unpruned" / "games";
+    unpruned.distillOutputDirectory = root / "unpruned";
+    unpruned.recordStateOutput = root / "unpruned.jsonl";
+    SelfPlayConfig plain = real_rules(config("plain", 2));
+    testing::internal::CaptureStdout();
+    ASSERT_EQ(run_selfplay({engine.get()}, c), 0);
+    ASSERT_EQ(run_selfplay({engine.get()}, unpruned), 0);
+    ASSERT_EQ(run_selfplay({engine.get()}, plain), 0);
+    testing::internal::GetCapturedStdout();
+    expect_reanalysis_reproduces(root, c, "forced_reanalysed", *engine);
+    expect_reanalysis_reproduces(root, unpruned, "unpruned_reanalysed", *engine);
+    // Pruning changes only the targets and the move draw: the first record
+    // has the same root as unpruned's. Forced playouts change the searches.
+    const std::vector<distill::Record> pruned = read_dir(root / "forced", "search_");
+    const std::vector<distill::Record> raw = read_dir(root / "unpruned", "search_");
+    const std::vector<distill::Record> stock = read_dir(root / "plain", "search_");
+    ASSERT_FALSE(stock.empty());
+    bool anyDiffers = raw.size() != stock.size();
+    for (size_t index = 0; !anyDiffers && index < raw.size(); ++index) {
+        anyDiffers = !same_policy_record(raw[index], stock[index]);
+    }
+    EXPECT_TRUE(anyDiffers);
+    ASSERT_FALSE(pruned.empty());
+    ASSERT_FALSE(raw.empty());
+    EXPECT_EQ(pruned[0].planeBits, raw[0].planeBits);
+    if (SearchParams::NUM_SEARCH_THREADS != 1) {
+        return;  // the two first searches are the same search only on one worker
+    }
+    EXPECT_EQ(pruned[0].value, raw[0].value);
+    size_t prunedEntries = 0;
+    size_t rawEntries = 0;
+    for (int board = 0; board < 2; ++board) {
+        for (const distill::PolicyEntry& entry : pruned[0].policy[board]) {
+            prunedEntries += entry.probability != 0 ? 1 : 0;
+        }
+        for (const distill::PolicyEntry& entry : raw[0].policy[board]) {
+            rawEntries += entry.probability != 0 ? 1 : 0;
+        }
+    }
+    EXPECT_LE(prunedEntries, rawEntries);
+}
+
+class ForcedPlayoutSearch : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() {
+        init_fairy_stockfish();
+        init_policy_index();
+    }
+
+    void SetUp() override {
+        engine = std::make_unique<Engine>(0, 1);
+        const auto model = std::filesystem::path(__FILE__).parent_path() / "data" / "uniform.onnx";
+        ASSERT_TRUE(engine->loadNetwork(model.string(), ""));
+    }
+
+    std::vector<RootEdgeStats> search(Board board, float k, uint8_t scope, size_t nodes = 300) {
+        Agent agent(1);
+        SearchOptions options;
+        options.targetNodes = nodes;
+        options.verbose = false;
+        options.enablePonder = false;
+        options.retainForReuse = false;
+        options.search.enableMateProbe = false;
+        options.search.enableRootMateSearch = false;
+        options.search.certifySelectedMove = false;
+        options.search.enableGumbelRootSearch = false;
+        options.search.forcedPlayoutsK = k;
+        options.search.forcedPlayoutsEdges = scope;
+        // Root noise: the uniform network's priors would all be equal, and
+        // then PUCT alone already gives every child the same visits.
+        options.search.rootDirichletAlpha = 0.3f;
+        options.search.rootDirichletEpsilon = 0.25f;
+        options.search.rootNoiseSeed = 12345;
+        agent.run_search(board, {engine.get()}, Stockfish::WHITE, false, options);
+        return agent.root_edge_stats();
+    }
+
+    static std::vector<int> visits(const std::vector<RootEdgeStats>& edges) {
+        std::vector<int> out;
+        for (const RootEdgeStats& edge : edges) {
+            out.push_back(edge.visits);
+        }
+        return out;
+    }
+
+    /**
+     * Sum over the in-scope edges of @p forced of how far @p run's visits of
+     * the same action fall below sqrt(k P N) (P from @p forced: the root
+     * noise is the same in both runs). An edge widening opened late can
+     * still lag, so the test compares runs rather than bounding each edge.
+     */
+    static double shortfall(const std::vector<RootEdgeStats>& run,
+                            const std::vector<RootEdgeStats>& forced, float k) {
+        int total = 0;
+        for (const RootEdgeStats& edge : run) {
+            total += edge.visits;
+        }
+        double sum = 0.0;
+        for (const RootEdgeStats& scoped : forced) {
+            if (!scoped.forcedScope || scoped.childType != NodeType::UNSOLVED) {
+                continue;
+            }
+            int visits = 0;
+            for (const RootEdgeStats& edge : run) {
+                visits = edge.action.same_moves(scoped.action) ? edge.visits : visits;
+            }
+            sum += std::max(0.0, static_cast<double>(SearchParams::forced_playouts(
+                                     k, scoped.prior, static_cast<float>(total))) - visits);
+        }
+        return sum;
+    }
+
+    void expect_forced(Board board, const std::vector<RootEdgeStats>& edges, float k, size_t nodes) {
+        const std::vector<RootEdgeStats> stock = search(board, 0.0f, SearchParams::FORCED_PLAYOUTS_PASS_DROP, nodes);
+        const double forcedShort = shortfall(edges, edges, k);
+        const double stockShort = shortfall(stock, edges, k);
+        EXPECT_LT(forcedShort, stockShort);
+        EXPECT_NE(visits(edges), visits(stock));
+    }
+
+    std::unique_ptr<Engine> engine;
+};
+
+TEST_F(ForcedPlayoutSearch, NoEdgeInScopeLeavesTheSearchAlone) {
+    // The start: no pocket, no wait (no time advantage), so no edge in the
+    // pass-drop scope and the search is the stock one, visit for visit.
+    Board board;
+    const std::vector<RootEdgeStats> stock = search(board, 0.0f, SearchParams::FORCED_PLAYOUTS_PASS_DROP);
+    const std::vector<RootEdgeStats> forced = search(board, 4.0f, SearchParams::FORCED_PLAYOUTS_PASS_DROP);
+    ASSERT_FALSE(stock.empty());
+    EXPECT_EQ(visits(stock), visits(forced));
+    for (const RootEdgeStats& edge : forced) {
+        EXPECT_FALSE(edge.forcedScope);
+        EXPECT_GT(edge.prior, 0.0f);
+    }
+    for (const RootEdgeStats& edge : stock) {
+        EXPECT_EQ(edge.prior, 0.0f);  // only filled with forced playouts on
+        EXPECT_FALSE(edge.forcedScope);
+    }
+}
+
+TEST_F(ForcedPlayoutSearch, DropEdgesAreInScopeAndForced) {
+    Board board;
+    board.set_fen(BOARD_A, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[NNn] w KQkq - 0 1");
+    board.set_fen(BOARD_B, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1");
+    const float k = 16.0f;
+    const std::vector<RootEdgeStats> edges = search(board, k, SearchParams::FORCED_PLAYOUTS_PASS_DROP, 400);
+    size_t drops = 0;
+    size_t quiet = 0;
+    for (const RootEdgeStats& edge : edges) {
+        const bool drop = edge.action.moveA != Stockfish::MOVE_NONE
+            && Stockfish::type_of(edge.action.moveA) == Stockfish::DROP;
+        EXPECT_EQ(edge.forcedScope, drop);
+        (drop ? drops : quiet) += 1;
+    }
+    EXPECT_GT(drops, 0u);
+    EXPECT_GT(quiet, 0u);
+    expect_forced(board, edges, k, 400);
+}
+
+TEST_F(ForcedPlayoutSearch, AllScopeForcesEveryExpandedEdge) {
+    Board board;
+    const float k = 16.0f;
+    const std::vector<RootEdgeStats> edges = search(board, k, SearchParams::FORCED_PLAYOUTS_ALL, 400);
+    ASSERT_FALSE(edges.empty());
+    for (const RootEdgeStats& edge : edges) {
+        EXPECT_TRUE(edge.forcedScope);
+    }
+    expect_forced(board, edges, k, 400);
 }
 
 #endif

@@ -12,6 +12,7 @@
 #include "search/search_params.h"
 #include "tools/clock_sampling.h"
 #include "tools/seat_clock_game.h"
+#include "tools/selfplay_forced.h"
 
 class Engine;
 
@@ -71,6 +72,9 @@ struct SelfPlayConfig {
     float resignThreshold = -0.90f;
     size_t resignConsecutivePlies = 3;
     double resignDisableFraction = 0.10;
+    // Dead since the fork began: the records keep root Q and the outcome
+    // apart, and the trainer blends them (distill-train --search-q-blend).
+    // main refuses any other value (Q_VALUE_RATIO_UNUSED).
     double qValueRatio = 0.15;
     double nodeRandomFactor = 0.05;
     float dirichletAlpha = 0.3f;
@@ -150,6 +154,9 @@ struct SelfPlayConfig {
     // deciding team's network (tools/think_policy.h): nodes, and in pace
     // mode the cost too. A network without the head searches at scale 1.
     bool thinkPolicy = false;
+    // Strength plan rank 9 (tools/selfplay_forced.h): forced playouts at
+    // the root and policy target pruning. Off by default (k = 0).
+    ForcedPlayouts forced;
     // Tests: called before every search of a seat-clock game.
     std::function<void(const SearchObservation&)> searchObserver;
 
@@ -165,6 +172,9 @@ struct SelfPlayConfig {
         return fastPolicyMask < 0 ? fast_nodes() < nodes : fastPolicyMask == 1;
     }
 };
+
+/// The only --q-value-ratio selfplay accepts: the flag never did anything.
+constexpr double Q_VALUE_RATIO_UNUSED = 0.15;
 
 /// What the playout cap decided for one searched decision.
 struct CapDecision {

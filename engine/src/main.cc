@@ -145,6 +145,13 @@ void printUsage(const char* progName) {
     cout << "      default: true when --fast-nodes < --nodes) --fast-dirichlet <bool> (false)" << endl;
     cout << "    --deep-dirichlet <bool> (true) --cap-seed-salt <n> (0x5EEDCA9)" << endl;
     cout << "    --record-state-output <file.jsonl> (every record's search root, for reanalyse)" << endl;
+    cout << "    Forced playouts (strength plan rank 9, KataGo; off by default):" << endl;
+    cout << "    --forced-playouts-k <k> (a root edge in scope below sqrt(k P N) visits is searched" << endl;
+    cout << "      first; 0 = off; KataGo uses 2) --forced-playouts-edges pass-drop|all (default" << endl;
+    cout << "      pass-drop: edges that drop or wait on either board) --policy-target-pruning" << endl;
+    cout << "      <bool> (prune the forced visits from the target and the move draw; default: on" << endl;
+    cout << "      exactly when k > 0)" << endl;
+    cout << "    --q-value-ratio 0.15 only (never used: the trainer blends, distill-train --search-q-blend)" << endl;
     cout << "    --resign-threshold <q> --resign-consecutive-plies <n> --resign-disable-fraction <x>" << endl;
     cout << "      (q < 0 resigns; resigned games keep their result but no moves-left target)" << endl;
     cout << "    --tree-reuse <bool> --tree-reuse-min-new-fraction <x> (keep the played move's subtree)" << endl;
@@ -205,6 +212,8 @@ void printUsage(const char* progName) {
     cout << "    --model <onnx> --states <jsonl> --output <dir> [--source-dst <dir|file> ..]" << endl;
     cout << "    --nodes <n> (0: the recorded budgets) --replay-noise <bool> --dirichlet <bool>" << endl;
     cout << "    --select <f> --skip-deep <bool> --parallel-engines <n> and the selfplay wave 2 options" << endl;
+    cout << "    --forced-playouts-k <k> --forced-playouts-edges pass-drop|all --policy-target-pruning <bool>" << endl;
+    cout << "      (the source run's; not in the state file)" << endl;
     cout << "  gendistill [options] Generate HDST distillation data from teacher-policy games" << endl;
     cout << "    --model <onnx> --positions <n> --threads <n> --batch-size <n> --output <dir>" << endl;
     cout << "    --seed <n> --max-macro-plies <n> --chunk-positions <n> --random-move-prob <x> --fens <bool>" << endl;
@@ -390,7 +399,16 @@ int main(int argc, char* argv[]) {
                 else if (option == "--resign-threshold") config.resignThreshold = stof(value);
                 else if (option == "--resign-consecutive-plies") config.resignConsecutivePlies = stoull(value);
                 else if (option == "--resign-disable-fraction") config.resignDisableFraction = stod(value);
-                else if (option == "--q-value-ratio") config.qValueRatio = stod(value);
+                else if (option == "--q-value-ratio") {
+                    // Dead flag (strength plan rank 5): refuse what it cannot do.
+                    config.qValueRatio = stod(value);
+                    if (config.qValueRatio != Q_VALUE_RATIO_UNUSED) {
+                        throw invalid_argument(
+                            "--q-value-ratio is not used by selfplay: records keep root Q and the"
+                            " outcome apart; blend them in training (distill-train --search-q-blend)");
+                    }
+                }
+                else if (config.forced.parse(option, value)) {}
                 else if (option == "--node-random-factor") config.nodeRandomFactor = stod(value);
                 else if (option == "--fairy-stockfish-mate-nodes") config.fairyStockfishMateNodes = stoull(value);
                 else if (option == "--chunk-samples") config.chunkSamples = stoull(value);
@@ -436,6 +454,7 @@ int main(int argc, char* argv[]) {
             }
             config.clock.validate();
             config.wave2.validate();
+            config.forced.validate();
             if (config.wave2.seat_clocks() || config.wave2.changes_search()) {
                 // Every wave 2 option is a clock-model option.
                 config.clockModel = true;
@@ -569,9 +588,11 @@ int main(int argc, char* argv[]) {
                 else if (option == "--parallel-engines") parallelEngines = stoull(value);
                 else if (option == "--batch-size") batchSize = stoi(value);
                 else if (parse_wave2_option(option, value, config.wave2)) {}
+                else if (config.forced.parse(option, value)) {}
                 else throw invalid_argument("Unknown reanalyse option: " + option);
             }
             config.wave2.validate();
+            config.forced.validate();
             if (config.statesFile.empty() || config.outputDirectory.empty()) {
                 throw invalid_argument("reanalyse needs --states and --output");
             }

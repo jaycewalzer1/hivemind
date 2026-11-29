@@ -1464,6 +1464,10 @@ SeatClockGameResult play_seat_clock_game(
             searchOptions.search.rootDirichletEpsilon = cap.dirichletEpsilon;
             searchOptions.search.rootNoiseSeed = selfplay_seed(
                 runId, gameIndex * config.maxMacroPlies + decisions);
+            if (!opponent) {
+                // Rank 9: forced playouts (off unless --forced-playouts-k).
+                config.forced.apply(searchOptions.search);
+            }
             searchOptions.clock = clock;
             if (config.wave2.hybrid.mode != HybridMode::OFF) {
                 // Spec v6: the trigger reads this decision's durative clock.
@@ -1575,6 +1579,14 @@ SeatClockGameResult play_seat_clock_game(
                 }
             } else {
                 edges = sampleEdges;
+            }
+            if (!opponent && config.forced.active() && config.forced.pruning_on()) {
+                // Rank 9: the forced visits leave the target and the move draw.
+                edges = prune_policy_target(edges, config.forced.k, searchOptions.search.cpuctInit,
+                                            searchOptions.search.cpuctBase, actualVisits);
+                sampleEdges = prune_policy_target(sampleEdges, config.forced.k,
+                                                  searchOptions.search.cpuctInit,
+                                                  searchOptions.search.cpuctBase, actualVisits);
             }
             const float rootQ = agent.root_q();
             sample.rootQ = rootQ;
@@ -2356,6 +2368,7 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                 searchOptions.search.rootDirichletAlpha = config.dirichletAlpha;
                 searchOptions.search.rootDirichletEpsilon = cap.dirichletEpsilon;
                 searchOptions.search.rootNoiseSeed = selfplay_seed(runId, gameIndex * config.maxMacroPlies + macroPly);
+                config.forced.apply(searchOptions.search);  // rank 9, off by default
                 if (config.clockModel) {
                     searchOptions.clock = time;
                     if (config.wave2.durativeTree) {
@@ -2406,6 +2419,10 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                 searchedVisits.fetch_add(actualVisits, std::memory_order_relaxed);
 
                 edges = selfplay_policy_edges(edges, agent.root_type(), choice, agent.certified_choice());
+                if (config.forced.active() && config.forced.pruning_on()) {
+                    edges = prune_policy_target(edges, config.forced.k, searchOptions.search.cpuctInit,
+                                                searchOptions.search.cpuctBase, actualVisits);
+                }
                 const float rootQ = agent.root_q();
                 sample.rootQ = rootQ;
                 if (config.writeTrainingChunks) {
