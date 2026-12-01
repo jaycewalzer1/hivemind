@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "tools/seat_clock_game.h"
+#include "tools/search_knobs.h"
 #include "tools/selfplay_forced.h"
 
 class Engine;
@@ -75,6 +76,10 @@ struct ReanalyseConfig {
     ForcedPlayouts forced;
     // Wait head: the source run's --wait-head (not in the state file).
     bool waitHead = false;
+    // The source run's search options (tools/search_knobs.h) and
+    // --record-prior (HDST v4 records with the root's network prior).
+    SearchKnobs search;
+    bool recordPrior = false;
     size_t chunkPositions = 250'000;
     size_t gamesPerBatch = 64;
 };

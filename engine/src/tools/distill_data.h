@@ -28,6 +28,13 @@
  * records store root Q as the value and, when the game finished, its result as
  * a one-hot WDL (zero for games cut off at the macro-ply limit). A resigned
  * game has a result but no real length: its moves-left is MOVES_LEFT_UNKNOWN.
+ *
+ * v4 (self-play/reanalyse --record-prior; main repo docs/time_strength_runs.md
+ * section 10): the v2 layout, then hasPrior u8[N] (1: the record's entries
+ * carry its root's network prior) and prior f16[P], parallel to
+ * policyProbability (same records, boards and entries; 0 in a record without
+ * one). A chunk is written as v4 exactly when one of its records has a prior,
+ * so without the option every chunk is v2 as before.
  */
 namespace distill {
 
@@ -49,6 +56,10 @@ struct Record {
     uint16_t ply = 0;
     int8_t outcome = OUTCOME_UNKNOWN;
     std::array<std::vector<PolicyEntry>, 2> policy;
+    // v4: the root's network prior per policy entry (IEEE half bits),
+    // parallel to policy[board]; only when hasPrior.
+    bool hasPrior = false;
+    std::array<std::vector<uint16_t>, 2> prior;
 };
 
 uint16_t half_bits(__half value);

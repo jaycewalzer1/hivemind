@@ -12,6 +12,7 @@
 #include "search/search_params.h"
 #include "tools/clock_sampling.h"
 #include "tools/seat_clock_game.h"
+#include "tools/search_knobs.h"
 #include "tools/selfplay_forced.h"
 
 class Engine;
@@ -162,6 +163,14 @@ struct SelfPlayConfig {
     // (RuntimeConfig::useWaitHead). A network without the output (it13, a
     // fresh iteration 1 generator) searches as before. Off by default.
     bool waitHead = false;
+    // Strength plan ranks 4, 11, 12 (tools/search_knobs.h): the learner
+    // team's searches (both teams outside league games). Unset = as before.
+    SearchKnobs search;
+    // Surprise weighting (rank 6; main repo docs/time_strength_runs.md
+    // section 10): every --distill-output record also stores its root's
+    // network prior per policy entry, and the chunks are HDST v4
+    // (distill_data.h). Off by default: v2 chunks, byte for byte as before.
+    bool recordPrior = false;
     // Tests: called before every search of a seat-clock game.
     std::function<void(const SearchObservation&)> searchObserver;
 

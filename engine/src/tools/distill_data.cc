@@ -16,6 +16,7 @@ namespace {
 
 constexpr std::array<char, 4> MAGIC = {'H', 'D', 'S', 'T'};
 constexpr uint32_t VERSION = 2;
+constexpr uint32_t PRIOR_VERSION = 4;
 
 }  // namespace
 
@@ -79,12 +80,22 @@ void write_chunk(const std::filesystem::path& path, const std::vector<Record>& r
     };
     const uint64_t count = records.size();
     uint64_t entries = 0;
+    bool anyPrior = false;
     for (const Record& record : records) {
         entries += record.policy[0].size() + record.policy[1].size();
+        if (record.hasPrior) {
+            anyPrior = true;
+            for (int board = 0; board < 2; ++board) {
+                if (record.prior[board].size() != record.policy[board].size()) {
+                    throw std::invalid_argument("HDST record prior does not match its policy entries");
+                }
+            }
+        }
     }
     const uint32_t planes = NB_INPUT_CHANNELS;
+    const uint32_t version = anyPrior ? PRIOR_VERSION : VERSION;
     write(MAGIC.data(), MAGIC.size());
-    write(&VERSION, sizeof(VERSION));
+    write(&version, sizeof(version));
     write(&planes, sizeof(planes));
     write(&count, sizeof(count));
     write(&entries, sizeof(entries));
@@ -109,6 +120,20 @@ void write_chunk(const std::filesystem::path& path, const std::vector<Record>& r
     for (const Record& r : records) {
         for (int board = 0; board < 2; ++board) {
             for (const PolicyEntry& e : r.policy[board]) write(&e.probability, sizeof(uint16_t));
+        }
+    }
+    if (anyPrior) {
+        for (const Record& r : records) {
+            const uint8_t has = r.hasPrior ? 1 : 0;
+            write(&has, sizeof(has));
+        }
+        const uint16_t zero = 0;
+        for (const Record& r : records) {
+            for (int board = 0; board < 2; ++board) {
+                for (size_t i = 0; i < r.policy[board].size(); ++i) {
+                    write(r.hasPrior ? &r.prior[board][i] : &zero, sizeof(uint16_t));
+                }
+            }
         }
     }
     stream.close();
@@ -139,7 +164,8 @@ std::vector<Record> read_chunk(const std::filesystem::path& path) {
     read(&planes, sizeof(planes));
     read(&count, sizeof(count));
     read(&entries, sizeof(entries));
-    if (magic != MAGIC || version != VERSION || planes != NB_INPUT_CHANNELS) {
+    if (magic != MAGIC || (version != VERSION && version != PRIOR_VERSION)
+        || planes != NB_INPUT_CHANNELS) {
         throw std::runtime_error("Not a readable HDST chunk: " + path.string());
     }
     std::vector<Record> records(count);
@@ -170,6 +196,22 @@ std::vector<Record> read_chunk(const std::filesystem::path& path) {
     for (Record& r : records) {
         for (int board = 0; board < 2; ++board) {
             for (PolicyEntry& e : r.policy[board]) read(&e.probability, sizeof(uint16_t));
+        }
+    }
+    if (version == PRIOR_VERSION) {
+        for (Record& r : records) {
+            uint8_t has = 0;
+            read(&has, sizeof(has));
+            r.hasPrior = has != 0;
+        }
+        for (Record& r : records) {
+            for (int board = 0; board < 2; ++board) {
+                std::vector<uint16_t> values(r.policy[board].size());
+                for (uint16_t& value : values) read(&value, sizeof(uint16_t));
+                if (r.hasPrior) {
+                    r.prior[board] = std::move(values);
+                }
+            }
         }
     }
     if (stream.peek() != std::ifstream::traits_type::eof()) {

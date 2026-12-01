@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "environment/board.h"
@@ -54,6 +56,16 @@ distill::Record search_record(Board& board, Stockfish::Color team, const TimeSta
  * moves-left `remaining` decisions (capped at 100) / 100, or
  * MOVES_LEFT_UNKNOWN when it was `resigned`.
  */
+/**
+ * Self-play --record-prior: sets `record`'s prior (HDST v4) from the search
+ * root's network priors per board (Agent::root_network_priors), one value per
+ * policy entry in the entries' order (policy_actions): the prior of that move
+ * at the root, 0 for a move the root had no prior for. Leaves hasPrior false
+ * when the root kept no priors or the record has no policy entries.
+ */
+void attach_prior(distill::Record& record, Board& board,
+                  const std::array<std::vector<std::pair<Stockfish::Move, float>>, 2>& priors);
+
 void finish_record(distill::Record& record, int outcome, bool finished, bool resigned, size_t remaining);
 
 }  // namespace root_record

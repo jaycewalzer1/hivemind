@@ -1467,6 +1467,9 @@ SeatClockGameResult play_seat_clock_game(
             if (!opponent) {
                 // Rank 9: forced playouts (off unless --forced-playouts-k).
                 config.forced.apply(searchOptions.search);
+                // Ranks 4, 11, 12 (unset: nothing changes) and --record-prior.
+                config.search.apply(searchOptions.search);
+                searchOptions.search.keepNetworkPriors = config.recordPrior;
             }
             // Wait head (off unless --wait-head): both teams; an opponent
             // network without the output (it13) adds nothing.
@@ -1605,6 +1608,9 @@ SeatClockGameResult play_seat_clock_game(
                     // Fast record: value, WDL and moves-left targets only.
                     record.policy[0].clear();
                     record.policy[1].clear();
+                }
+                if (config.recordPrior && !opponent) {
+                    root_record::attach_prior(record, board, agent.root_network_priors());
                 }
                 if (!opponent) {
                     result.distillRecords.push_back(std::move(record));
@@ -1838,6 +1844,10 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
             throw std::invalid_argument("The opponent network must match the learner's inputs (wide or not)");
         }
     }
+    if (config.recordPrior && config.distillOutputDirectory.empty()) {
+        throw std::invalid_argument("--record-prior needs --distill-output (it is an HDST field)");
+    }
+    config.search.validate();
     const bool spec7 = config.pace.active() || league || config.thinkPolicy;
     const bool checkpointing = config.checkpointGames > 0;
     if ((checkpointing || config.resume) && config.writeTrainingChunks) {
@@ -2373,6 +2383,8 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                 searchOptions.search.rootNoiseSeed = selfplay_seed(runId, gameIndex * config.maxMacroPlies + macroPly);
                 config.forced.apply(searchOptions.search);  // rank 9, off by default
                 searchOptions.search.useWaitHead = config.waitHead;  // off by default
+                config.search.apply(searchOptions.search);  // unset: nothing changes
+                searchOptions.search.keepNetworkPriors = config.recordPrior;
                 if (config.clockModel) {
                     searchOptions.clock = time;
                     if (config.wave2.durativeTree) {
@@ -2442,6 +2454,9 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                     if (cap.masked) {
                         record.policy[0].clear();
                         record.policy[1].clear();
+                    }
+                    if (config.recordPrior) {
+                        root_record::attach_prior(record, board, agent.root_network_priors());
                     }
                     distillRecords.push_back(std::move(record));
                 }

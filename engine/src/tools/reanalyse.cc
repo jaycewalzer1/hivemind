@@ -1,4 +1,5 @@
 #include "tools/reanalyse.h"
+#include "tools/root_record.h"
 
 #include <algorithm>
 #include <atomic>
@@ -249,6 +250,8 @@ GameOutput reanalyse_game(const ReanalyseConfig& config, size_t runNodes, const 
         options.search.rootNoiseSeed = state.noiseSeed;
         config.forced.apply(options.search);  // rank 9, off by default
         options.search.useWaitHead = config.waitHead;  // off by default
+        config.search.apply(options.search);  // the source run's; unset = as before
+        options.search.keepNetworkPriors = config.recordPrior;
         if (state.clockSet) {
             options.clock = state.clock;
         }
@@ -290,6 +293,9 @@ GameOutput reanalyse_game(const ReanalyseConfig& config, size_t runNodes, const 
             root, BOARD_A, root.side_to_move(BOARD_A) == team, edges);
         record.policy[1] = selfplay_distill_policy(
             root, BOARD_B, root.side_to_move(BOARD_B) == ~team, edges);
+        if (config.recordPrior) {
+            root_record::attach_prior(record, root, agent.root_network_priors());
+        }
         output.records.push_back(std::move(record));
         output.searchVisits.push_back(visits);
     }
@@ -313,6 +319,7 @@ int run_reanalyse(const std::vector<Engine*>& engines, const ReanalyseConfig& co
     if (!(config.select > 0.0 && config.select <= 1.0)) {
         throw std::invalid_argument("--select must be in (0, 1]");
     }
+    config.search.validate();
     std::ifstream states(config.statesFile);
     if (!states) {
         throw std::runtime_error("Cannot open " + config.statesFile.string());

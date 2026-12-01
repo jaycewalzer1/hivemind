@@ -317,6 +317,14 @@ void write_summary(
            << "  \"contender_q_veto_delta\": " << config.contenderQVetoDelta << ",\n"
            << "  \"baseline_q_veto_delta\": " << config.baselineQVetoDelta << ",\n"
            << "  \"positions_file\": \"" << config.positionsFile.string() << "\",\n";
+    // Search options as UCI has them (tools/search_knobs.h); only when set,
+    // so a run without them writes the summary as before.
+    if (!config.contenderKnobs.empty()) {
+        stream << "  \"contender_search_options\": \"" << config.contenderKnobs.describe() << "\",\n";
+    }
+    if (!config.baselineKnobs.empty()) {
+        stream << "  \"baseline_search_options\": \"" << config.baselineKnobs.describe() << "\",\n";
+    }
     if (config.clockModel) {
         stream << "  \"time_model\": \"clock\",\n"
                << "  \"clock\": {\"level_start_fraction\": " << config.clock.levelStartFraction
@@ -894,6 +902,18 @@ int run_tournament(
         || config.dirichletEpsilon < 0.0f
         || config.dirichletEpsilon > 1.0f) {
         throw std::invalid_argument("Invalid tournament Dirichlet configuration");
+    }
+    config.contenderKnobs.validate();
+    config.baselineKnobs.validate();
+    for (const bool isContender : {true, false}) {
+        const SearchKnobs& knobs = isContender ? config.contenderKnobs : config.baselineKnobs;
+        if (knobs.waitHead.value_or(false)) {
+            // As selfplay's line: a network without the output searches as before.
+            std::cout << "tournament wait head: " << (isContender ? "contender" : "baseline")
+                      << " on, the network "
+                      << ((isContender ? contender : baseline)->hasWait() ? "has" : "has no")
+                      << " wait output" << std::endl;
+        }
     }
     if (!std::isfinite(config.contenderPwCoefficient)
         || !std::isfinite(config.baselinePwCoefficient)

@@ -41,6 +41,7 @@ add_executable(
   test_search_balance.cc
   test_league_pace.cc
   test_search_options.cc
+  test_strength_extras.cc
   test_wait_head.cc
   test_uci_record.cc
 )

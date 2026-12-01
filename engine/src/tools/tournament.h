@@ -11,6 +11,7 @@
 
 #include "search/search_params.h"
 #include "tools/clock_sampling.h"
+#include "tools/search_knobs.h"
 #include "tools/seat_clock_game.h"
 #include "Fairy-Stockfish/src/types.h"
 
@@ -74,6 +75,13 @@ struct TournamentConfig {
     float baselineQValueWeight = SearchParams::Q_VALUE_WEIGHT;
     float contenderQVetoDelta = SearchParams::Q_VETO_DELTA;
     float baselineQVetoDelta = SearchParams::Q_VETO_DELTA;
+    // The UCI search options as --{contender,baseline}-<name> (tools/
+    // search_knobs.h: wait-head, cpuct-base, dynamic-fpu, variance-scaled-
+    // cpuct, variance-cpuct-scale, enhanced-checks, enhanced-checks-first-
+    // visit, root-epsilon-greedy, forced-playouts-k/-edges, draw-contempt,
+    // mate and Gumbel switches). Unset = the side searches as before.
+    SearchKnobs contenderKnobs;
+    SearchKnobs baselineKnobs;
     std::filesystem::path positionsFile;
     std::string contenderModelSignature;
     std::string baselineModelSignature;
@@ -157,6 +165,7 @@ struct TournamentConfig {
             ? contenderQValueWeight : baselineQValueWeight;
         searchConfig.qVetoDelta = isContender
             ? contenderQVetoDelta : baselineQVetoDelta;
+        (isContender ? contenderKnobs : baselineKnobs).apply(searchConfig);
         return searchConfig;
     }
 

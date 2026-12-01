@@ -209,6 +209,13 @@ void printUsage(const char* progName) {
     cout << "    --wait-head <bool> (add the network's \"wait\" output to each board's pass logit at" << endl;
     cout << "      every expansion, root and below; a network without it searches as before; default" << endl;
     cout << "      false; docs/time_strength_runs.md)" << endl;
+    cout << "    --record-prior <bool> (HDST v4: every --distill-output record also stores the root's" << endl;
+    cout << "      network prior per policy entry, for surprise weighting; default false)" << endl;
+    cout << "    Search options (strength plan ranks 4, 11, 12; unset = as before; plain numbers):" << endl;
+    cout << "    --cpuct-init <x> --cpuct-base <x> --fpu-reduction <x> --dynamic-fpu <bool>" << endl;
+    cout << "    --policy-temperature <t> --variance-scaled-cpuct <bool> --variance-cpuct-scale <x>" << endl;
+    cout << "      (default 0.85) --enhanced-checks <floor 0..1> --enhanced-checks-first-visit <bool>" << endl;
+    cout << "      --root-epsilon-greedy <eps> (the learner team's searches; reanalyse takes them too)" << endl;
     cout << "  searchdiag         Root candidates of searches at several node budgets, per FEN" << endl;
     cout << "    --model <onnx> --fens <file> --output <jsonl> --budgets 50,200,800 --positions <n> --every <n>" << endl;
     cout << "  reanalyse [options] Re-search the roots of selfplay --record-state-output as HDST records" << endl;
@@ -217,7 +224,8 @@ void printUsage(const char* progName) {
     cout << "    --select <f> --skip-deep <bool> --parallel-engines <n> and the selfplay wave 2 options" << endl;
     cout << "    --forced-playouts-k <k> --forced-playouts-edges pass-drop|all --policy-target-pruning <bool>" << endl;
     cout << "      (the source run's; not in the state file)" << endl;
-    cout << "    --wait-head <bool> (the source run's; default false)" << endl;
+    cout << "    --wait-head <bool> (the source run's; default false) --record-prior <bool>" << endl;
+    cout << "    and the selfplay search options (the source run's)" << endl;
     cout << "  gendistill [options] Generate HDST distillation data from teacher-policy games" << endl;
     cout << "    --model <onnx> --positions <n> --threads <n> --batch-size <n> --output <dir>" << endl;
     cout << "    --seed <n> --max-macro-plies <n> --chunk-positions <n> --random-move-prob <x> --fens <bool>" << endl;
@@ -239,6 +247,14 @@ void printUsage(const char* progName) {
     cout << "    --{contender,baseline}-factored-fpu <k> (its FPU from shared-move siblings; 0 = off)" << endl;
     cout << "    --{contender,baseline}-fpu-reduction <x>" << endl;
     cout << "    --{contender,baseline}-policy-temperature <t> (search prior softmax temperature)" << endl;
+    cout << "    --{contender,baseline}-wait-head <bool> (UseWaitHead) --{contender,baseline}-cpuct-base <x>" << endl;
+    cout << "    --{contender,baseline}-{dynamic-fpu,variance-scaled-cpuct,enhanced-checks-first-visit} <bool>" << endl;
+    cout << "    --{contender,baseline}-{variance-cpuct-scale,enhanced-checks,root-epsilon-greedy,draw-contempt} <x>" << endl;
+    cout << "    --{contender,baseline}-forced-playouts-k <k> --{contender,baseline}-forced-playouts-edges pass-drop|all" << endl;
+    cout << "    --{contender,baseline}-{mate-probe,frozen-race,conditional-mate-probe,certify-selected-move," << endl;
+    cout << "      gumbel-root-search} <bool> --{contender,baseline}-internal-mate-probe off|telemetry|bias|certify|certifyonly" << endl;
+    cout << "    --{contender,baseline}-root-gumbel-{pool-size,initial-candidates,replenishment,max-round-visits} <n>" << endl;
+    cout << "    --{contender,baseline}-root-gumbel-value-scale <x> (all: UCI's search options, unset = as before)" << endl;
     cout << "    --contender-threads <n> --baseline-threads <n> --positions <tsv>" << endl;
     cout << "    --contender-{mcgs,transpositions,root-mate-search,wdl-eval} <bool>" << endl;
     cout << "    --baseline-{mcgs,transpositions,root-mate-search,wdl-eval} <bool>" << endl;
@@ -447,6 +463,8 @@ int main(int argc, char* argv[]) {
                 else if (option == "--opponent-k") config.opponentK = stoi(value);
                 else if (option == "--think-policy") config.thinkPolicy = parse_bool_argument(value);
                 else if (option == "--wait-head") config.waitHead = parse_bool_argument(value);
+                else if (option == "--record-prior") config.recordPrior = parse_bool_argument(value);
+                else if (parse_selfplay_search_knob(option, value, config.search)) {}
                 else if (option == "--learner-team") {
                     if (value == "random") config.learnerTeam = -1;
                     else if (value == "white") config.learnerTeam = 0;
@@ -595,6 +613,8 @@ int main(int argc, char* argv[]) {
                 else if (parse_wave2_option(option, value, config.wave2)) {}
                 else if (config.forced.parse(option, value)) {}
                 else if (option == "--wait-head") config.waitHead = parse_bool_argument(value);
+                else if (option == "--record-prior") config.recordPrior = parse_bool_argument(value);
+                else if (parse_selfplay_search_knob(option, value, config.search)) {}
                 else throw invalid_argument("Unknown reanalyse option: " + option);
             }
             config.wave2.validate();
@@ -887,6 +907,8 @@ int main(int argc, char* argv[]) {
                     }
                     config.hybridSide = value;
                 }
+                else if (parse_side_search_knob(option, value, config.contenderKnobs,
+                                                config.baselineKnobs)) {}
                 else if (parse_clock_option(option, value, config.clockModel, config.clock)) {}
                 else if (parse_wave2_option(option, value, config.wave2)) {}
                 else throw invalid_argument("Unknown tournament option: " + option);

@@ -76,6 +76,40 @@ distill::Record search_record(Board& board, Stockfish::Color team, const TimeSta
     return record;
 }
 
+void attach_prior(distill::Record& record, Board& board,
+                  const std::array<std::vector<std::pair<Stockfish::Move, float>>, 2>& priors) {
+    record.hasPrior = false;
+    record.prior[0].clear();
+    record.prior[1].clear();
+    if (priors[0].empty() || priors[1].empty()
+        || (record.policy[0].empty() && record.policy[1].empty())) {
+        return;
+    }
+    for (int boardNumber : {BOARD_A, BOARD_B}) {
+        const size_t index = static_cast<size_t>(boardNumber);
+        if (record.policy[index].empty()) {
+            continue;
+        }
+        const std::vector<Stockfish::Move> actions = distill::policy_actions(board, boardNumber);
+        if (actions.size() != record.policy[index].size()) {
+            throw std::runtime_error("Record prior: the policy entries are not the board's actions");
+        }
+        std::vector<uint16_t>& values = record.prior[index];
+        values.reserve(actions.size());
+        for (const Stockfish::Move move : actions) {
+            float prior = 0.0f;
+            for (const auto& [rootMove, rootPrior] : priors[index]) {
+                if (rootMove == move) {
+                    prior = rootPrior;
+                    break;
+                }
+            }
+            values.push_back(distill::half_bits(__float2half_rn(prior)));
+        }
+    }
+    record.hasPrior = true;
+}
+
 void finish_record(distill::Record& record, int outcome, bool finished, bool resigned, size_t remaining) {
     record.outcome = static_cast<int8_t>(outcome);
     if (finished) {
