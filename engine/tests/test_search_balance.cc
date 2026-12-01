@@ -357,22 +357,33 @@ TEST_F(SearchBalanceSelfPlay, StateDumpDoesNotChangeTheRunAndReanalyseReproduces
     testing::internal::GetCapturedStdout();
     const std::vector<distill::Record> a = read_dir(root / "plain", "search_");
     const std::vector<distill::Record> b = read_dir(root / "dumped", "search_");
-    ASSERT_EQ(a.size(), b.size());
-    // The dump is a side output only: same records, PGN and seat clocks.
-    for (size_t index = 0; index < a.size(); ++index) {
-        EXPECT_EQ(a[index].planeBits, b[index].planeBits);
-        EXPECT_EQ(a[index].value, b[index].value);
-    }
-    EXPECT_EQ(read_file(root / "plain" / "games" / "games.pgn"),
-              read_file(root / "dumped" / "games" / "games.pgn"));
+    ASSERT_FALSE(a.empty());
+    ASSERT_FALSE(b.empty());
     EXPECT_FALSE(std::filesystem::exists(root / "plain" / "cap_counts.json"));
-    // The dump itself is a function of the seed (TimeState padding zeroed).
-    SelfPlayConfig again = config("again", 2);
-    again.recordStateOutput = root / "again.jsonl";
-    testing::internal::CaptureStdout();
-    ASSERT_EQ(run_selfplay({engine.get()}, again), 0);
-    testing::internal::GetCapturedStdout();
-    EXPECT_EQ(read_file(dumped.recordStateOutput), read_file(again.recordStateOutput));
+    // With several search workers per engine a search is not reproducible
+    // (worker interleaving decides the visits; measured 2026-12-01 on the
+    // 4-worker build: two runs of one config gave 126 vs 128 and 130 vs 128
+    // records, or the same count with other positions), so two runs can only
+    // be compared on a one-worker build. There the dump must change nothing
+    // and is itself a function of the seed. The reanalysis below needs only
+    // the dumped run, so it is checked on every build.
+    if (SearchParams::NUM_SEARCH_THREADS == 1) {
+        ASSERT_EQ(a.size(), b.size());
+        // The dump is a side output only: same records, PGN and seat clocks.
+        for (size_t index = 0; index < a.size(); ++index) {
+            EXPECT_EQ(a[index].planeBits, b[index].planeBits);
+            EXPECT_EQ(a[index].value, b[index].value);
+        }
+        EXPECT_EQ(read_file(root / "plain" / "games" / "games.pgn"),
+                  read_file(root / "dumped" / "games" / "games.pgn"));
+        // The dump itself is a function of the seed (TimeState padding zeroed).
+        SelfPlayConfig again = config("again", 2);
+        again.recordStateOutput = root / "again.jsonl";
+        testing::internal::CaptureStdout();
+        ASSERT_EQ(run_selfplay({engine.get()}, again), 0);
+        testing::internal::GetCapturedStdout();
+        EXPECT_EQ(read_file(dumped.recordStateOutput), read_file(again.recordStateOutput));
+    }
 
     ReanalyseConfig re;
     re.statesFile = dumped.recordStateOutput;
@@ -393,8 +404,11 @@ TEST_F(SearchBalanceSelfPlay, StateDumpDoesNotChangeTheRunAndReanalyseReproduces
     const std::string summary = read_file(root / "reanalysed" / "reanalyse.json");
     EXPECT_EQ(json_count(summary, "reanalysed"), b.size());
     EXPECT_EQ(json_count(summary, "planes_equal"), b.size());
-    // Fidelity gate: >= 99% of records reproduce policy and value exactly.
-    EXPECT_GE(json_count(summary, "policy_and_value_equal") * 100, b.size() * 99) << summary;
+    if (SearchParams::NUM_SEARCH_THREADS == 1) {
+        // Fidelity gate: >= 99% of records reproduce policy and value exactly
+        // (a re-search is no more reproducible than the run with several workers).
+        EXPECT_GE(json_count(summary, "policy_and_value_equal") * 100, b.size() * 99) << summary;
+    }
     const std::vector<distill::Record> r = read_dir(root / "reanalysed", "reanalyse_");
     ASSERT_EQ(r.size(), b.size());
     for (size_t index = 0; index < r.size(); ++index) {
