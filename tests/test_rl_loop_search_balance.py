@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,9 @@ from hivemind.paths import PROJECT_ROOT
 
 REAL_RUN = subprocess.run
 REAL_POPEN = subprocess.Popen
+# Stub self-play takes this long per visit on the loop's clock (World.clock), so a segment's wall_s / gpu_s, which
+# the controller's realised cost reads, follows its visits instead of how fast the machine ran the stub.
+STUB_SECONDS_PER_VISIT = 1e-3
 CONTROLLER = rl_loop.search_balance_controller()
 CHALLENGER_PRIOR = {"score_stage": True, "probe_bias_measured": True, "search_q_blend": True,
                     "policy_positions": True}
@@ -86,6 +90,14 @@ class World:
         monkeypatch.setattr(train, "policy_positions", lambda dirs: 90 * len(list(dirs)))
         monkeypatch.setattr(rl_loop, "RETRY_SECONDS", 0)
         monkeypatch.setattr(module, "RETRY_SECONDS", 0)
+        # The loop times each self-play segment with time.monotonic() (marker wall_s, gpu_s), and the controller
+        # turns the challenger's time against its twin's into a gamma sample, which sets the next iteration's
+        # challenger games (round(segment_games / c)). With the stub's real duration (milliseconds, any ratio)
+        # that was a coin flip; the loop's clock instead advances by each stub segment's visits.
+        self.clock = 0.0
+        clock = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+        clock.monotonic = lambda: time.monotonic() + self.clock
+        monkeypatch.setattr(module, "time", clock)
 
     def loop(self):
         return self.module.Loop(self.args, generator=self.generator, checkpoint=self.checkpoint,
@@ -132,10 +144,13 @@ class World:
         records.mkdir(parents=True, exist_ok=True)
         (data / f"search_{seed}_00000.dst").write_bytes(b"chunk %d" % seed)
         (records / "seat_clocks.tsv").write_text("game\tnodes\n" + "".join(f"{g + 1}\t800\n" for g in range(games)))
+        visits = 800 * games    # seat_clocks.tsv's node budgets
         if "--deep-fraction" in command:
             (data / "cap_counts.json").write_text(json.dumps({"records": 10 * games, "deep": games, "masked": 0,
                                                               "deep_visits": 3200 * games,
                                                               "fast_visits": 7200 * games}))
+            visits = (3200 + 7200) * games
+        self.clock += STUB_SECONDS_PER_VISIT * visits
         for g in range(games):
             stream.write(f"selfplay game {g + 1}/{games} winner 0\n")
         stream.write(f"selfplay complete {games} games\n")
