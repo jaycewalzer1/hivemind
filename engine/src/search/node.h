@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -234,6 +235,12 @@ private:
     void mark_edge_visited_locked(size_t childIdx) {
         unvisitedEdges.erase({edges[childIdx].prior,
                               static_cast<int>(childIdx)});
+        if (extras_ && extras_->hasCheckRatios) {
+            // Rank 11, first-visit-only: the edge's prior is the network's
+            // from its first visit on.
+            edges[childIdx].prior *= check_ratio_locked(
+                candidateGenerator.getGenerated(childIdx));
+        }
         visitedEdgePositions[childIdx] = static_cast<int>(visitedEdges.size());
         visitedEdges.push_back(static_cast<int>(childIdx));
         visitedPolicySum += edges[childIdx].prior;
@@ -260,6 +267,14 @@ private:
     }
     void mark_edge_unvisited_locked(size_t childIdx) {
         visitedPolicySum -= edges[childIdx].prior;
+        if (extras_ && extras_->hasCheckRatios) {
+            // Back to unvisited: the raised prior again.
+            const float ratio = check_ratio_locked(
+                candidateGenerator.getGenerated(childIdx));
+            if (ratio > 0.0f) {
+                edges[childIdx].prior /= ratio;
+            }
+        }
         const int position = visitedEdgePositions[childIdx];
         const int lastChildIdx = visitedEdges.back();
         visitedEdges[position] = lastChildIdx;
@@ -330,7 +345,8 @@ private:
         if (record && config.utilityStdevStats && weight > 0.0f) {
             config.utilityStdevStats->add(stdev);
         }
-        return SearchParams::variance_cpuct_factor(stdev, reference);
+        return SearchParams::variance_cpuct_factor(stdev, reference,
+                                                   config.varianceCpuctScale);
     }
 
     // An edge's Q as PUCT selection sees it, virtual loss included. Takes the
@@ -720,6 +736,10 @@ public:
                          reserveForSelection ? 1 : 0});
         visitedEdgePositions.push_back(-1);
         const int childIdx = expandedCount;
+        if ((existingNode || reserveForSelection) && extras_ && extras_->hasCheckRatios) {
+            // Rank 11, first-visit-only: born visited, so the network's prior.
+            edges.back().prior *= check_ratio_locked(candidate);
+        }
         if (existingNode || reserveForSelection) {
             visitedPolicySum += edges.back().prior;
             visitedEdgePositions.back() = static_cast<int>(visitedEdges.size());
@@ -777,7 +797,9 @@ public:
                              int plannedBoard = -1,
                              const std::vector<uint8_t>& handTypesA = {},
                              const std::vector<uint8_t>& handTypesB = {},
-                             uint8_t mustMoveBoards = 0) {
+                             uint8_t mustMoveBoards = 0,
+                             const std::vector<float>* networkPriorsA = nullptr,
+                             const std::vector<float>* networkPriorsB = nullptr) {
         std::unique_lock<std::shared_mutex> guard(nodeMutex);
         
         // Already expanded by another thread
@@ -785,6 +807,8 @@ public:
             return false;
         }
         expansionKey_ = expansionKey;
+        set_extras_locked(actionsA, actionsB, priorsA, priorsB,
+                          networkPriorsA, networkPriorsB, config);
         
         std::vector<float> rootPriorsA = priorsA;
         std::vector<float> rootPriorsB = priorsB;
@@ -1222,6 +1246,36 @@ public:
         std::shared_lock<std::shared_mutex> guard(nodeMutex);
         return candidateGenerator.promoted();
     }
+    /**
+     * @brief Self-play --record-prior: board @p boardIndex's network priors
+     * (RuntimeConfig::keepNetworkPriors) as (move, prior) in the order the
+     * expansion was given its actions. Empty when the node was expanded
+     * without them (option off, or a proof root).
+     */
+    std::vector<std::pair<Stockfish::Move, float>> network_priors(int boardIndex) const {
+        std::shared_lock<std::shared_mutex> guard(nodeMutex);
+        std::vector<std::pair<Stockfish::Move, float>> priors;
+        if (!extras_ || !extras_->hasNetworkPriors || boardIndex < 0 || boardIndex > 1) {
+            return priors;
+        }
+        const auto& actions = extras_->actions[static_cast<size_t>(boardIndex)];
+        const auto& values = extras_->networkPriors[static_cast<size_t>(boardIndex)];
+        for (size_t i = 0; i < actions.size() && i < values.size(); ++i) {
+            priors.emplace_back(actions[i], values[i]);
+        }
+        return priors;
+    }
+
+    /** Rank 11 first-visit-only (tests): the edge's current prior ratio. */
+    float check_ratio(int childIdx) const {
+        std::shared_lock<std::shared_mutex> guard(nodeMutex);
+        if (!extras_ || !extras_->hasCheckRatios || childIdx < 0
+            || static_cast<size_t>(childIdx) >= edges.size()) {
+            return 1.0f;
+        }
+        return check_ratio_locked(candidateGenerator.getGenerated(static_cast<size_t>(childIdx)));
+    }
+
     std::vector<std::pair<Stockfish::Move, float>> board_priors(int boardIndex) const {
         std::shared_lock<std::shared_mutex> guard(nodeMutex);
         std::vector<std::pair<Stockfish::Move, float>> priors;
@@ -1537,5 +1591,84 @@ public:
         // For direct move selection, we just use visits or Q-veto
         return bestVisitIdx;
     }
-    
+
+private:
+    // What an expansion keeps only when an option asks for it (rank 11
+    // first-visit-only enhanced checks, self-play --record-prior); null
+    // otherwise. Last in the class so the node grows by one pointer.
+    struct Extras {
+        // The actions as the expansion was given them, per board.
+        std::array<std::vector<Stockfish::Move>, 2> actions;
+        // keepNetworkPriors: the network's priors, parallel to actions.
+        bool hasNetworkPriors = false;
+        std::array<std::vector<float>, 2> networkPriors;
+        // First-visit-only: clean / raised per action of a board whose
+        // priors were raised (empty for a board that was not).
+        bool hasCheckRatios = false;
+        std::array<std::vector<float>, 2> checkRatios;
+    };
+    std::unique_ptr<Extras> extras_;
+
+    // Caller holds nodeMutex exclusively, before the generator is set up.
+    void set_extras_locked(const std::vector<Stockfish::Move>& actionsA,
+                           const std::vector<Stockfish::Move>& actionsB,
+                           const std::vector<float>& priorsA,
+                           const std::vector<float>& priorsB,
+                           const std::vector<float>* networkA,
+                           const std::vector<float>* networkB,
+                           const SearchParams::RuntimeConfig& config) {
+        extras_.reset();
+        if (!networkA || !networkB || networkA->size() != priorsA.size()
+            || networkB->size() != priorsB.size()) {
+            return;
+        }
+        const bool keep = config.keepNetworkPriors;
+        const bool firstVisit = config.enhancedChecksFirstVisit
+            && config.enhancedChecksThreshold > 0.0f
+            && (*networkA != priorsA || *networkB != priorsB);
+        if (!keep && !firstVisit) {
+            return;
+        }
+        extras_ = std::make_unique<Extras>();
+        extras_->actions = {actionsA, actionsB};
+        if (keep) {
+            extras_->hasNetworkPriors = true;
+            extras_->networkPriors = {*networkA, *networkB};
+        }
+        if (firstVisit) {
+            const std::array<const std::vector<float>*, 2> clean = {networkA, networkB};
+            const std::array<const std::vector<float>*, 2> raised = {&priorsA, &priorsB};
+            for (size_t board = 0; board < 2; ++board) {
+                if (*clean[board] == *raised[board]) {
+                    continue;
+                }
+                std::vector<float>& ratios = extras_->checkRatios[board];
+                ratios.resize(raised[board]->size(), 1.0f);
+                for (size_t i = 0; i < ratios.size(); ++i) {
+                    const float from = (*raised[board])[i];
+                    ratios[i] = from > 0.0f ? (*clean[board])[i] / from : 1.0f;
+                }
+            }
+            extras_->hasCheckRatios = true;
+        }
+    }
+
+    // First-visit-only: clean / raised of an action, the product over its two
+    // halves (1 for a half on a board that was not raised).
+    float check_ratio_locked(const JointActionCandidate& action) const {
+        float ratio = 1.0f;
+        for (size_t board = 0; board < 2; ++board) {
+            const std::vector<float>& ratios = extras_->checkRatios[board];
+            if (ratios.empty()) {
+                continue;
+            }
+            const Stockfish::Move move = board == 0 ? action.moveA : action.moveB;
+            const std::vector<Stockfish::Move>& actions = extras_->actions[board];
+            const auto found = std::find(actions.begin(), actions.end(), move);
+            if (found != actions.end()) {
+                ratio *= ratios[static_cast<size_t>(std::distance(actions.begin(), found))];
+            }
+        }
+        return ratio;
+    }
 };

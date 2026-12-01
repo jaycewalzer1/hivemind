@@ -593,6 +593,23 @@ void UCI::setoption(std::istringstream& is) {
                                   : searchConfig.varianceScaledCpuct) = value == "true";
             std::cout << "info string " << name << " set to " << value << std::endl;
         }
+    } else if (name == "VarianceCpuctScalePermille") {
+        // Rank 12's scale: factor 1 + scale (s / s_ref - 1); read only with
+        // VarianceScaledCpuct on. Default 850 (KataGo's 0.85).
+        const int permille = std::clamp(std::stoi(value), 0, 10000);
+        searchConfig.varianceCpuctScale = static_cast<float>(permille) / 1000.0f;
+        std::cout << "info string VarianceCpuctScalePermille set to " << permille << std::endl;
+    } else if (name == "EnhancedChecksFirstVisit") {
+        // Rank 11: the check bonus only until an edge's first visit.
+        if (value == "true" || value == "false") {
+            const bool on = value == "true";
+            // Retained nodes were expanded without (or with) the ratios.
+            if (on != searchConfig.enhancedChecksFirstVisit && agent) {
+                agent->reset_search_state();
+            }
+            searchConfig.enhancedChecksFirstVisit = on;
+            std::cout << "info string EnhancedChecksFirstVisit set to " << value << std::endl;
+        }
     } else if (name == "EnhancedChecksPermille" || name == "RootEpsilonGreedyPermille") {
         // Rank 11: the check prior floor (0 = off) and the root epsilon (0 = off).
         const int permille = std::clamp(std::stoi(value), 0, 1000);
@@ -1074,7 +1091,11 @@ void UCI::send_uci_response() {
     cout << "option name DynamicFPU type check default "
          << (SearchParams::ENABLE_DYNAMIC_FPU ? "true" : "false") << endl;
     cout << "option name VarianceScaledCpuct type check default false" << endl;
+    cout << "option name VarianceCpuctScalePermille type spin default "
+         << static_cast<int>(SearchParams::VARIANCE_CPUCT_SCALE * 1000.0f + 0.5f)
+         << " min 0 max 10000" << endl;
     cout << "option name EnhancedChecksPermille type spin default 0 min 0 max 1000" << endl;
+    cout << "option name EnhancedChecksFirstVisit type check default false" << endl;
     cout << "option name RootEpsilonGreedyPermille type spin default 0 min 0 max 1000" << endl;
     cout << "option name UseWaitHead type check default false" << endl;
     cout << "option name MateProbe type check default "

@@ -272,6 +272,10 @@ void Node::configure_root_search(
     if (promotedPriors.size() == edges.size()) {
         for (size_t index = 0; index < edges.size(); ++index) {
             edges[index].prior = promotedPriors[index];
+            if (extras_ && extras_->hasCheckRatios && visitedEdgePositions[index] >= 0) {
+                // Rank 11 first-visit-only: a visited edge keeps the network's prior.
+                edges[index].prior *= check_ratio_locked(candidateGenerator.getGenerated(index));
+            }
         }
         reindex_edge_priors_locked();
     }

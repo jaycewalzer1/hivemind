@@ -1420,6 +1420,18 @@ void SearchThread::process_batch(
                                      ctx.plannedMates, ctx.time.joint_plan_free_share());
             }
 
+            // The priors as the network gave them, before the checks bonus:
+            // kept by the node for self-play --record-prior, and the base of
+            // the rank 11 first-visit-only ratios. Copied only when asked.
+            const bool keepNetworkPriors = runtimeConfig.keepNetworkPriors
+                || (runtimeConfig.enhancedChecksFirstVisit
+                    && runtimeConfig.enhancedChecksThreshold > 0.0f);
+            vector<float> networkPriorsA, networkPriorsB;
+            if (keepNetworkPriors) {
+                networkPriorsA = priorsA;
+                networkPriorsB = priorsB;
+            }
+
             if (runtimeConfig.enhancedChecksThreshold > 0.0f) {
                 // Rank 11: checking moves below the threshold raised to it.
                 SearchParams::enhance_check_priors(
@@ -1470,7 +1482,9 @@ void SearchThread::process_batch(
                                        (1u << ctx.time.hybrid_event_board())
                                        | (ctx.time.hybrid_event_below_sit()
                                               ? HYBRID_MUST_MOVE_BELOW_SIT : 0u))
-                                 : uint8_t{0});
+                                 : uint8_t{0},
+                             keepNetworkPriors ? &networkPriorsA : nullptr,
+                             keepNetworkPriors ? &networkPriorsB : nullptr);
             ctx.leaf->release_evaluation_reservation();
                 
             // Backup value with WDL and moves-left shaping
@@ -2007,7 +2021,9 @@ void SearchThread::expand_leaf_node(Node* leaf,
                                     int plannedBoard,
                                     const vector<uint8_t>& handTypesA,
                                     const vector<uint8_t>& handTypesB,
-                                    uint8_t mustMoveBoards) {
+                                    uint8_t mustMoveBoards,
+                                    const vector<float>* networkPriorsA,
+                                    const vector<float>* networkPriorsB) {
     // Store the position hash in the node for MCGS
     if (positionHash != 0) {
         leaf->set_hash(positionHash);
@@ -2020,7 +2036,7 @@ void SearchThread::expand_leaf_node(Node* leaf,
                               runtimeConfig, capturesA, capturesB,
                               jointFactorsA, jointFactorsB, jointFactorRank,
                               expansionKey, plannedBoard, handTypesA, handTypesB,
-                              mustMoveBoards);
+                              mustMoveBoards, networkPriorsA, networkPriorsB);
     
     // Note: The first child created during try_init_and_expand doesn't have its
     // hash computed yet (would require board access). However, when that child

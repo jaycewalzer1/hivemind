@@ -236,6 +236,12 @@ TEST_F(UCIOpeningNoiseTest, AdvertisesOptionsInUciHandshake) {
         "option name BackgroundSearch type check default true"),
         std::string::npos);
     EXPECT_NE(output.str().find(
+        "option name VarianceCpuctScalePermille type spin default 850 min 0 max 10000"),
+        std::string::npos);
+    EXPECT_NE(output.str().find(
+        "option name EnhancedChecksFirstVisit type check default false"),
+        std::string::npos);
+    EXPECT_NE(output.str().find(
         "option name OpeningNoise type check default false"),
         std::string::npos);
     EXPECT_NE(output.str().find(
@@ -521,4 +527,24 @@ TEST_F(UCIOpeningNoiseTest, StrengthPlanSearchOptionsDefaultOffAndSet) {
     EXPECT_FLOAT_EQ(UCIOpeningNoiseTestPeer::current_search_config(uci).rootEpsilonGreedy, 1.0f);
     set_option(uci, "VarianceScaledCpuct", "maybe");
     EXPECT_TRUE(UCIOpeningNoiseTestPeer::current_search_config(uci).varianceScaledCpuct);
+}
+
+TEST_F(UCIOpeningNoiseTest, VarianceScaleAndFirstVisitChecksDefaultAndSet) {
+    // Rank 12's scale knob and rank 11's first-visit-only bonus.
+    UCI uci;
+    const auto defaults = UCIOpeningNoiseTestPeer::current_search_config(uci);
+    EXPECT_EQ(defaults.varianceCpuctScale, SearchParams::VARIANCE_CPUCT_SCALE);
+    EXPECT_FALSE(defaults.enhancedChecksFirstVisit);
+    set_option(uci, "VarianceCpuctScalePermille", "1500");
+    set_option(uci, "EnhancedChecksFirstVisit", "true");
+    auto config = UCIOpeningNoiseTestPeer::current_search_config(uci);
+    EXPECT_FLOAT_EQ(config.varianceCpuctScale, 1.5f);
+    EXPECT_TRUE(config.enhancedChecksFirstVisit);
+    set_option(uci, "VarianceCpuctScalePermille", "99999");
+    set_option(uci, "EnhancedChecksFirstVisit", "maybe");
+    config = UCIOpeningNoiseTestPeer::current_search_config(uci);
+    EXPECT_FLOAT_EQ(config.varianceCpuctScale, 10.0f);
+    EXPECT_TRUE(config.enhancedChecksFirstVisit);
+    set_option(uci, "EnhancedChecksFirstVisit", "false");
+    EXPECT_FALSE(UCIOpeningNoiseTestPeer::current_search_config(uci).enhancedChecksFirstVisit);
 }

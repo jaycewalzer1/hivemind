@@ -8965,6 +8965,19 @@ vector<RootEdgeStats> Agent::root_edge_stats() const {
     return stats;
 }
 
+std::array<std::vector<std::pair<Stockfish::Move, float>>, 2> Agent::root_network_priors() const {
+    std::array<std::vector<std::pair<Stockfish::Move, float>>, 2> priors;
+    if (searchStatus_ != GameStatus::ONGOING || !rootNode || !rootNode->is_expanded()) {
+        return priors;
+    }
+    priors[0] = rootNode->network_priors(0);
+    priors[1] = rootNode->network_priors(1);
+    if (priors[0].empty() || priors[1].empty()) {
+        return {};
+    }
+    return priors;
+}
+
 float Agent::root_q() const {
     if (!rootNode) {
         return 0.0f;

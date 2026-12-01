@@ -948,12 +948,16 @@ struct UtilityStdevStats {
     }
 };
 
-/// The exploration multiplier of rank 12 for stddev @p stdev against @p reference.
-inline float variance_cpuct_factor(float stdev, float reference) {
-    if (!(reference > 0.0f) || !std::isfinite(stdev)) {
+/// The exploration multiplier of rank 12 for stddev @p stdev against
+/// @p reference: 1 + scale * (stdev / reference - 1), clamped. @p scale is
+/// RuntimeConfig::varianceCpuctScale (UCI VarianceCpuctScalePermille; default
+/// VARIANCE_CPUCT_SCALE, KataGo's cpuctUtilityStdevScale 0.85; 0 = factor 1).
+inline float variance_cpuct_factor(float stdev, float reference,
+                                   float scale = VARIANCE_CPUCT_SCALE) {
+    if (!(reference > 0.0f) || !std::isfinite(stdev) || !std::isfinite(scale)) {
         return 1.0f;
     }
-    return std::clamp(1.0f + VARIANCE_CPUCT_SCALE * (stdev / reference - 1.0f),
+    return std::clamp(1.0f + scale * (stdev / reference - 1.0f),
                       VARIANCE_CPUCT_MIN_FACTOR, VARIANCE_CPUCT_MAX_FACTOR);
 }
 
@@ -966,6 +970,18 @@ inline float variance_cpuct_factor(float stdev, float reference) {
  * joint action holding a check on either board gains, and under progressive
  * widening it is opened (its first visit) earlier. RuntimeConfig
  * enhancedChecksThreshold 0 = off (the default); CrazyAra uses 0.1.
+ *
+ * Rank 11, first-visit-only (RuntimeConfig::enhancedChecksFirstVisit, UCI
+ * EnhancedChecksFirstVisit, off by default; acts only with a threshold > 0):
+ * the raised priors order the expansion and the choice among unvisited edges
+ * as above, but when an edge is first selected (its first visit, virtual loss
+ * included) its prior goes back to the network's: it is multiplied, per
+ * board, by the ratio clean / raised of its half on that board, and divided
+ * again if the edge goes back to unvisited. So a check is opened earlier but
+ * explored at its own prior once it has been looked at. Exact for the product
+ * joint prior; in a root joint-policy pool (joint factors) the pool's own
+ * normalisation of the raised priors stays. A node where nothing was raised
+ * keeps no ratios and searches exactly as with the plain bonus.
  *
  * Rank 11, root epsilon-greedy: at the root only (depth 0, not Gumbel), with
  * probability rootEpsilonGreedy a selection takes a uniformly random
@@ -1088,11 +1104,23 @@ struct RuntimeConfig {
     uint8_t hybridEventLands = 0;
     // Strength plan 2026-11-28, ranks 11 and 12 (see above); all off by default.
     bool varianceScaledCpuct = false;
+    // Rank 12's scale ("factor" knob): factor = 1 + scale * (s / s_ref - 1).
+    // Read only with varianceScaledCpuct on. Default: KataGo's 0.85.
+    float varianceCpuctScale = VARIANCE_CPUCT_SCALE;
     // Running stddev average of this search (rank 12). Agent::run_search sets
     // it for the workers' copy; null = compare against the fixed prior.
     UtilityStdevStats* utilityStdevStats = nullptr;
     float enhancedChecksThreshold = 0.0f;
+    // Rank 11, first-visit-only bonus (above); off by default.
+    bool enhancedChecksFirstVisit = false;
     float rootEpsilonGreedy = 0.0f;
+    // Self-play --record-prior: every node expanded by the search keeps the
+    // network's per-board priors as the search made them (softmax at the
+    // policy temperature, wait offset included when on) before Dirichlet
+    // noise, plan carry, the hybrid pass floor and enhanced checks, so the
+    // record of a root can store them (Agent::root_network_priors). Changes
+    // no search decision. Off by default (nothing is kept).
+    bool keepNetworkPriors = false;
     // Wait head (docs/time_strength_runs.md, main repo; UCI UseWaitHead,
     // selfplay --wait-head): at every expansion, root and below
     // (SearchThread::process_batch), add the network's "wait" output for a

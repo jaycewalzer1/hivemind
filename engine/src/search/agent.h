@@ -576,6 +576,14 @@ public:
 
     /** Returns the evaluated Q-value of the root node after search. */
     float root_q() const;
+
+    /**
+     * @brief Self-play --record-prior: the last search root's network priors
+     * per board (SearchParams::RuntimeConfig::keepNetworkPriors), as (move,
+     * prior) pairs. Both empty when the root kept none (the option was off
+     * when it was expanded, or a one-edge proof root).
+     */
+    std::array<std::vector<std::pair<Stockfish::Move, float>>, 2> root_network_priors() const;
     GameStatus search_status() const { return searchStatus_; }
     NodeType root_type() const { return rootNode ? rootNode->get_node_type() : NodeType::UNSOLVED; }
     bool certified_choice() const { return certifiedChoice_; }

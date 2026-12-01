@@ -423,7 +423,9 @@ public:
                           int plannedBoard = -1,
                           const vector<uint8_t>& handTypesA = {},
                           const vector<uint8_t>& handTypesB = {},
-                          uint8_t mustMoveBoards = 0);
+                          uint8_t mustMoveBoards = 0,
+                          const vector<float>* networkPriorsA = nullptr,
+                          const vector<float>* networkPriorsB = nullptr);
     void backup(vector<TrajectoryEntry>& trajectory, float value);
     void cancel_virtual_losses(const vector<TrajectoryEntry>& trajectory);
     
