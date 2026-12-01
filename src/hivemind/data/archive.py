@@ -9,7 +9,9 @@ data/distill/train becomes distill/train-000.tar.zst.
 """
 
 import json
+from functools import lru_cache
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -21,10 +23,39 @@ MANIFEST = "archive.json"
 # recognised as one the archive already holds. Level 9 is 15-20% smaller than
 # zstd's default and still packs hundreds of MB/s, far faster than an upload.
 TAR = ["tar", "--format=posix", "-I", "zstd -9 -T0"]
+TAR_OPTIONS = TAR[1:]
 
 
 class ArchiveError(Exception):
     pass
+
+
+def _is_gnu_tar(binary):
+    try:
+        result = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and "GNU tar" in result.stdout
+
+
+@lru_cache(maxsize=1)
+def gnu_tar():
+    """The GNU tar binary: `tar` when it is GNU tar (Linux, PACE: TAR exactly), else `gtar` (macOS with Homebrew's
+    gnu-tar), else None. macOS's own tar is bsdtar, which has no --compare (the read-back check) and reads -I as
+    a file list, so it is never used."""
+    for binary in ("tar", "gtar"):
+        if shutil.which(binary) and _is_gnu_tar(binary):
+            return binary
+    return None
+
+
+def tar_command():
+    """TAR with the GNU tar binary gnu_tar() finds; ArchiveError without one."""
+    binary = gnu_tar()
+    if binary is None:
+        raise ArchiveError("archive and restore need GNU tar (tar --compare reads every member back); this "
+                           "machine's tar is not GNU tar and there is no gtar (macOS: brew install gnu-tar)")
+    return [binary, *TAR_OPTIONS]
 
 
 def manifest(directory):
@@ -92,17 +123,18 @@ def archive(api, repo, directory, log=print, paths=None):
     stored = held(directory)
     new = {path: stat for path, stat in files(directory, paths).items() if stored.get(path) != stat}
     if new:
+        tar = tar_command()
         # Numbered in archive.json's order. A tarball uploaded but never
         # recorded is overwritten by the next one, which holds its files too.
         path_in_repo = f"{hub_path(directory)}-{len(record['archives']):03d}.tar.zst"
         with tempfile.TemporaryDirectory(dir=directory.parent, prefix=f".{directory.name}-archive-") as scratch:
             tarball, listing = Path(scratch) / "archive.tar.zst", Path(scratch) / "files"
             listing.write_text("".join(f"{path}\0" for path in new))
-            subprocess.run(TAR + ["-cf", str(tarball), "-C", str(directory), "--null", "-T", str(listing)],
+            subprocess.run(tar + ["-cf", str(tarball), "-C", str(directory), "--null", "-T", str(listing)],
                            check=True)
             # --compare reads every member back and checks its contents, size
             # and mtime against the file on disk.
-            subprocess.run(TAR + ["--compare", "-f", str(tarball), "-C", str(directory)], check=True)
+            subprocess.run(tar + ["--compare", "-f", str(tarball), "-C", str(directory)], check=True)
             digest, size = sha256(tarball), tarball.stat().st_size
             api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
             api.upload_file(path_or_fileobj=str(tarball), path_in_repo=path_in_repo, repo_id=repo,
@@ -136,6 +168,7 @@ def restore(directory, log=print, download=None):
     for path, index in latest.items():
         if not (directory / path).exists():
             wanted.setdefault(index, []).append(path)
+    tar = tar_command() if wanted else None
     for index in sorted(wanted):
         entry = record["archives"][index]
         with tempfile.TemporaryDirectory(dir=directory.parent, prefix=f".{directory.name}-restore-") as scratch:
@@ -145,7 +178,7 @@ def restore(directory, log=print, download=None):
             listing, unpacked = Path(scratch) / "files", Path(scratch) / "unpacked"
             listing.write_text("".join(f"{path}\0" for path in wanted[index]))
             unpacked.mkdir()
-            subprocess.run(TAR + ["-xf", str(tarball), "-C", str(unpacked), "--null", "-T", str(listing)],
+            subprocess.run(tar + ["-xf", str(tarball), "-C", str(unpacked), "--null", "-T", str(listing)],
                            check=True)
             # Moved into place whole, so an interrupted restore leaves no
             # partial file for the next one to take as already there.

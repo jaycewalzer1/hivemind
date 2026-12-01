@@ -37,4 +37,8 @@ class ArchiveHub:
 def archive_hub(tmp_path):
     if shutil.which("zstd") is None:
         pytest.skip("needs the zstd binary")
+    from hivemind.data.archive import gnu_tar
+    if gnu_tar() is None:
+        # macOS: tar is bsdtar (no --compare); Linux's tar is GNU tar, so this never skips there.
+        pytest.skip("needs GNU tar: tar here is bsdtar and there is no gtar (brew install gnu-tar)")
     return ArchiveHub(tmp_path / "hub")

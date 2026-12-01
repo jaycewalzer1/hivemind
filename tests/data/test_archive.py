@@ -109,3 +109,22 @@ def test_restore_refuses_a_tarball_that_changed_on_the_hub(tmp_path, archive_hub
     with pytest.raises(archive.ArchiveError, match="changed since it was archived"):
         archive.restore(directory, quiet, archive_hub.download)
     assert archive.files(directory) == {}
+
+
+@pytest.mark.parametrize("gnu, expected", [({"tar", "gtar"}, archive.TAR), ({"gtar"}, ["gtar", *archive.TAR[1:]]),
+                                           (set(), None)])
+def test_only_gnu_tar_archives(monkeypatch, tmp_path, gnu, expected):
+    """GNU tar `tar` (Linux) gives TAR exactly; else `gtar`; with bsdtar alone archive() and restore() refuse
+    rather than run a tar without --compare."""
+    monkeypatch.setattr(archive.shutil, "which", lambda binary: f"/bin/{binary}")
+    monkeypatch.setattr(archive, "_is_gnu_tar", lambda binary: binary in gnu)
+    archive.gnu_tar.cache_clear()
+    try:
+        if expected is not None:
+            assert archive.tar_command() == expected
+        else:
+            with pytest.raises(archive.ArchiveError, match="GNU tar"):
+                archive.archive(None, "me/archive", write(tmp_path / "search", {"a.dst": b"x"}), quiet)
+            assert archive.files(tmp_path / "search") == {"a.dst": archive.file_stat(tmp_path / "search" / "a.dst")}
+    finally:
+        archive.gnu_tar.cache_clear()
