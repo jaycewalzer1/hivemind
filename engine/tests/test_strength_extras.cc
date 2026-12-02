@@ -195,6 +195,8 @@ TEST_F(StrengthExtras, FirstVisitOnlyKeepsNoRatiosWhereNothingWasRaised) {
     EXPECT_EQ(node.check_ratio(0), 1.0f);
 }
 
+// Probe networks (wait_plus, uniform) load in ONNX Runtime only; TensorRT refuses FP32 probes, as in test_wait_head.cc.
+#if defined(HIVEMIND_BACKEND_ONNXRUNTIME)
 // ---- searches: the options off are bit-exact; the record prior --------------
 
 namespace {
@@ -284,6 +286,8 @@ TEST_F(StrengthExtras, NetworkPriorsComeBeforeNoiseAndTheChecksBonus) {
         EXPECT_EQ(plain.priors[0][i].second, other.priors[0][i].second);
     }
 }
+
+#endif  // HIVEMIND_BACKEND_ONNXRUNTIME
 
 // ---- HDST v4 -------------------------------------------------------------------
 
@@ -427,6 +431,8 @@ TEST(SearchKnobs, SelfplayScopeIsTheStrengthPlanSubset) {
     EXPECT_FLOAT_EQ(config.varianceCpuctScale, 0.5f);
 }
 
+// Probe networks (wait_plus, uniform) load in ONNX Runtime only; TensorRT refuses FP32 probes, as in test_wait_head.cc.
+#if defined(HIVEMIND_BACKEND_ONNXRUNTIME)
 // ---- self-play --record-prior end to end -------------------------------------
 
 namespace {
@@ -515,3 +521,4 @@ TEST_F(RecordPriorSelfPlay, RecordsCarryTheRootPriorPerPolicyEntry) {
     bad.distillOutputDirectory.clear();
     EXPECT_THROW(run_selfplay({engine.get()}, bad), std::invalid_argument);
 }
+#endif  // HIVEMIND_BACKEND_ONNXRUNTIME
