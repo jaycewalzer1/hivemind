@@ -28,7 +28,22 @@ Spec v7 (think_gain head): a chunk directory may hold `think_labels.npz`
 position among the directory's records in chunk order (chunk_paths order, as
 the engine wrote them). read_chunk then adds `think_gain` [N, 2] float32 and
 `has_think_gain` [N, 2] bool for the chunk's rows; chunks without the file
-get neither, and DistillDataset fills in unlabelled rows."""
+get neither, and DistillDataset fills in unlabelled rows.
+
+Stored search prior (strength plan rank 6; talisman docs/time_strength_runs.md
+section 10; engine tools/distill_data.h): selfplay/reanalyse --record-prior
+true writes HDST v4, the v2 layout followed by
+
+  hasPrior   u8[N]    1: the record's entries carry its root's network prior
+  prior      f16[P]   parallel to policyProbability (same records, boards and
+                      entries); 0 in a record without one
+
+and a chunk is v4 exactly when one of its records has a prior. When the wide
+timing is attached (hivemind.distill.timing) a v4 chunk becomes v5 (fork
+Python only, the engine never reads it): the v3 layout (v2 + timing block),
+then the same hasPrior and prior. read_chunk gives such chunks `has_prior` [N]
+bool and `prior_probability` [P] float16; other versions get neither key, so
+nothing changes for them."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -50,6 +65,10 @@ from hivemind.domain.wide_planes import extend_planes, narrow_planes
 MAGIC = b"HDST"
 VERSION = 2
 TIMED_VERSION = 3
+PRIOR_VERSION = 4           # v2 + stored prior (engine --record-prior)
+TIMED_PRIOR_VERSION = 5     # v3 + stored prior (a v4 chunk after hivemind.distill.timing)
+PRIOR_VERSIONS = (PRIOR_VERSION, TIMED_PRIOR_VERSION)
+TIMED_VERSIONS = (TIMED_VERSION, TIMED_PRIOR_VERSION)
 HEADER_BYTES = 28
 PLANES = NUM_CLOCKED_CHANNELS
 LEGACY_PLANES = NUM_BUGHOUSE_CHANNELS
@@ -64,10 +83,10 @@ def _header(raw, path):
         raise ValueError(f"{path}: not an HDST chunk")
     version, planes = (int(v) for v in np.frombuffer(raw, np.uint32, 2, 4))
     allowed = (PLANES, LEGACY_PLANES) if version == VERSION else (PLANES, WIDE_PLANES)
-    if version not in (VERSION, TIMED_VERSION) or planes not in allowed:
+    if version not in (VERSION, TIMED_VERSION, *PRIOR_VERSIONS) or planes not in allowed:
         raise ValueError(f"{path}: version {version}, {planes} planes "
                          f"(expected {VERSION} with {PLANES} or {LEGACY_PLANES}, "
-                         f"or {TIMED_VERSION} with {PLANES} or {WIDE_PLANES})")
+                         f"or {TIMED_VERSION}, {PRIOR_VERSION} or {TIMED_PRIOR_VERSION} with {PLANES} or {WIDE_PLANES})")
     n, entries = (int(v) for v in np.frombuffer(raw, np.uint64, 2, 12))
     return n, entries, planes, version
 
@@ -123,7 +142,7 @@ def read_chunk(path, layout="narrow"):
         "policy_index": take(np.uint16, entries),
         "policy_probability": take(np.float16, entries),
     }
-    if version == TIMED_VERSION:
+    if version in TIMED_VERSIONS:
         chunk["seat_clocks_ms"] = take(np.float32, n * 4).reshape(n, 4)
         chunk["elapsed_ms"] = take(np.float32, n * 2).reshape(n, 2)
         chunk["recent_landed"] = take(np.uint8, n * NUM_ARRIVALS).reshape(n, NUM_ARRIVALS)
@@ -133,6 +152,9 @@ def read_chunk(path, layout="narrow"):
     else:
         chunk["has_arrivals"] = np.zeros(n, bool)
         chunk["arrivals"] = np.zeros((n, NUM_ARRIVALS), np.float32)
+    if version in PRIOR_VERSIONS:
+        chunk["has_prior"] = take(np.uint8, n) != 0
+        chunk["prior_probability"] = take(np.float16, entries)
     if offset != len(raw) or int(chunk["policy_count"].sum()) != entries:
         raise ValueError(f"{path}: truncated or inconsistent chunk")
     if planes == LEGACY_PLANES:
@@ -244,7 +266,7 @@ def head_chunk(chunk, count):
     entries = int(chunk["policy_count"][:count].astype(np.int64).sum())
     per_position = {"plane_bits", "plane_values", "value", "wdl", "moves_left", "ply", "outcome",
                     "policy_count", "arrivals", "has_arrivals", "seat_clocks_ms", "elapsed_ms",
-                    "recent_landed", "think_gain", "has_think_gain"}
+                    "recent_landed", "think_gain", "has_think_gain", "has_prior"}
     return {key: array[:count] if key in per_position else array[:entries]
             for key, array in chunk.items()}
 

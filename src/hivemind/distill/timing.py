@@ -29,7 +29,15 @@ import struct
 import chess
 import numpy as np
 
-from hivemind.distill.data import HEADER_BYTES, MAGIC, TIMED_VERSION, VERSION, chunk_paths
+from hivemind.distill.data import (
+    HEADER_BYTES,
+    MAGIC,
+    PRIOR_VERSION,
+    TIMED_PRIOR_VERSION,
+    TIMED_VERSION,
+    VERSION,
+    chunk_paths,
+)
 from hivemind.distill.labels import UNFINISHED, game_lines
 from hivemind.domain.wide_planes import relative_order
 
@@ -88,7 +96,8 @@ def _write_atomic(path, data):
 def attach_timing(log, seat_rows, data):
     """Rewrite the v2 chunks under `data` as v3 with the timing of
     `seat_rows` (a seat_clocks.tsv), checking the counts against the game
-    lines of `log`. Chunks already v3 are left alone. Returns a summary;
+    lines of `log`; a v4 chunk (stored prior) becomes v5, its timing block
+    before the prior (hivemind.distill.data). Chunks already v3 or v5 are left alone. Returns a summary;
     raises ValueError when records and rows do not line up."""
     rows = read_seat_rows(seat_rows)
     games = game_lines(Path(log).read_text(errors="replace").splitlines())
@@ -114,11 +123,19 @@ def attach_timing(log, seat_rows, data):
     start, rewritten, labelled = 0, 0, int(finished.sum())
     for path, version, count in headers:
         stop = start + count
-        if version == VERSION:
+        if version in (VERSION, PRIOR_VERSION):
             raw = bytearray(Path(path).read_bytes())
-            struct.pack_into("<I", raw, 4, TIMED_VERSION)
-            raw += timing_block(rows["clocks"][start:stop], rows["elapsed"][start:stop],
-                                rows["recent"][start:stop], arrivals[start:stop])
+            block = timing_block(rows["clocks"][start:stop], rows["elapsed"][start:stop],
+                                 rows["recent"][start:stop], arrivals[start:stop])
+            if version == VERSION:
+                struct.pack_into("<I", raw, 4, TIMED_VERSION)
+                raw += block
+            else:
+                # v4's tail (hasPrior u8[N], prior f16[P]) stays last.
+                entries = struct.unpack_from("<Q", raw, 20)[0]
+                tail = count + 2 * entries
+                struct.pack_into("<I", raw, 4, TIMED_PRIOR_VERSION)
+                raw = raw[:len(raw) - tail] + block + raw[len(raw) - tail:]
             _write_atomic(Path(path), bytes(raw))
             rewritten += 1
         start = stop

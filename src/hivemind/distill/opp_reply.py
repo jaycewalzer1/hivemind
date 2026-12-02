@@ -195,13 +195,14 @@ def head(chunk, count):
             "opp_reply_probability": chunk["opp_reply_probability"][:entries]}
 
 
-def dataset_class():
-    """DistillDataset with the opponent-reply targets in each batch (`opp_reply`: [(target, mask)] per board)."""
+def dataset_class(base=None):
+    """`base` (default DistillDataset) with the opponent-reply targets in each batch (`opp_reply`: [(target, mask)]
+    per board)."""
     import torch
 
     from hivemind.distill.data import POLICY_SIZE, DistillDataset
 
-    class OppReplyDataset(DistillDataset):
+    class OppReplyDataset(base or DistillDataset):
         def __init__(self, chunks, device, source=0):
             super().__init__(chunks, device, source=source)
             cat = lambda key: np.concatenate([c[key] for c in chunks])  # noqa: E731

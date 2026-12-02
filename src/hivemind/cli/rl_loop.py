@@ -732,10 +732,11 @@ class Loop:
         extra += self.option("wave2_options").engine_args()
         extra += cap
         extra += think
-        # --selfplay-engine-args (strength plan ranks 2 and 9, hivemind.trainer_extras): never for validation.
+        # --selfplay-engine-args (strength plan ranks 2, 4, 9, 11, 12) and --record-prior (rank 6,
+        # hivemind.trainer_extras): never for validation.
         passthrough = trainer_extras.selfplay_args(self.args) if name != "val" else []
         if passthrough:
-            missing = [f for f in passthrough[::2] if not engine_supports(self.args.selfplay_engine, f)]
+            missing = trainer_extras.engine_lacks(engine_help(self.args.selfplay_engine), passthrough)
             if missing:
                 raise StageFailed(f"{name}: {self.args.selfplay_engine} lacks {', '.join(missing)}")
             extra += passthrough
@@ -1372,6 +1373,8 @@ class Loop:
             summary["wave2"] = self.option("wave2_options").as_dict()
         if flag_baseline:
             summary["baseline_time_model"] = "flag"
+        if trainer_extras.match_args(self.args):
+            summary["match_engine_args"] = trainer_extras.match_args(self.args)
         self.log(f"it{self.n} vs {name}: {json.dumps(summary)}")
         self.mark(f"match_{name}", summary)
 
@@ -1387,6 +1390,12 @@ class Loop:
             self.wait_for_quiet()
             self.log(f"it{self.n} match vs {name} ({baseline}, {games} games at {movetime} ms"
                      + (", on a simulated clock" if clock == "clock" else "") + note + ")")
+            # --match-engine-args (hivemind.trainer_extras): the candidate's matches only, not a mini-gate's nets.
+            knobs = trainer_extras.match_args(self.args) if contender is None else []
+            if knobs:
+                missing = trainer_extras.engine_lacks(engine_help(self.args.match_engine), knobs)
+                if missing:
+                    raise StageFailed(f"match vs {name}: {self.args.match_engine} lacks {', '.join(missing)}")
             command = [str(self.args.match_engine), "tournament",
                        "--contender", str(contender or self.it / "models" / "C.onnx"), "--baseline", str(baseline),
                        "--movetime", str(movetime), "--games", str(games), "--seed", str(seed),
@@ -1394,7 +1403,7 @@ class Loop:
                        *(("--time-model", "clock") if clock == "clock" else ()),
                        *(("--baseline-time-model", "flag") if flag_baseline else ()),
                        *(("--resume", "true") if self.resume_matches else ()),
-                       *wave2.tournament_args(self.option("wave2_options").engine_args())]
+                       *wave2.tournament_args(self.option("wave2_options").engine_args()), *knobs]
             with log.open("a" if self.resume_matches else "w") as stream:
                 process = subprocess.Popen(command, cwd=ENGINE_DIR, stdout=stream, stderr=subprocess.STDOUT)
                 status = None
@@ -1464,6 +1473,8 @@ class Loop:
         if flag_baseline:
             summary["baseline_time_model"] = "flag"
         summary.update(games=played, sprt=sprt)
+        if trainer_extras.match_args(self.args):
+            summary["match_engine_args"] = trainer_extras.match_args(self.args)
         self.log(f"it{self.n} vs {name}: {json.dumps(summary)}")
         self.mark(f"match_{name}", summary)
 
