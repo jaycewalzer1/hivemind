@@ -197,7 +197,10 @@ def _torch_eval_outputs(model, planes):
 def _onnx_eval_outputs(path, planes):
     import onnxruntime as ort
 
-    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+    session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     names = [output.name for output in session.get_outputs()]
     return dict(zip(names, session.run(None, {"data": planes.numpy()})))
 
@@ -210,6 +213,7 @@ def init_v9(checkpoint, out_dir, models_dir, name=None, positions=128, seed=0,
 
     if name is None:
         name = f"{size}-v9"
+    torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
     checkpoint, out_dir, models_dir = Path(checkpoint), Path(out_dir), Path(models_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
