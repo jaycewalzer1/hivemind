@@ -69,12 +69,17 @@ def embed_s_to_v9(source_checkpoint, seed=0, optimistic_policy_head=False, size=
     if size not in V9_BLOCKS:
         raise ValueError(f"embed_s_to_v9 supports size in {tuple(V9_BLOCKS)}, got {size!r}")
     torch.manual_seed(seed)
-    src, src_size, _ = load_twin_board_checkpoint(source_checkpoint, wide=True, think_gain=False,
-                                                  wait_head=False, opp_reply_head=False,
-                                                  final_material_head=False, optimistic_policy_head=False)
+    src, src_size, src_variant = load_twin_board_checkpoint(
+        source_checkpoint, wide=True, think_gain=False, wait_head=False,
+        opp_reply_head=False, final_material_head=False, optimistic_policy_head=False)
     if src_size != "twin-s":
         raise ValueError(f"embed_s_to_v9 expects a twin-s source checkpoint, got {src_size!r}")
-    variant = {"blocks": V9_BLOCKS[size], **V9_BASE_VARIANT}
+    variant = {
+        "blocks": V9_BLOCKS[size],
+        "se_every": src_variant.get("se_every", 4),
+        "block": src_variant.get("block", "bottleneck"),
+        **V9_BASE_VARIANT,
+    }
     if src.attention is not None:
         variant["attention_dim"] = src.attention.to_tokens[0].out_channels
         variant["attention_style"] = "full" if hasattr(src.attention, "query_norm") else "lite"
@@ -163,9 +168,13 @@ def embed_s_to_v9(source_checkpoint, seed=0, optimistic_policy_head=False, size=
         head.body[3].weight[:, :c_p].copy_(src.policy_head.body[3].weight)
         head.body[3].weight[:, c_p:].zero_()
 
-    # 6. Value head: input is [A+B (c_d), |A-B| (c_d)]; read only 0..c_s-1 of A+B at step 0.
+    # 6. Value head: input is [A+B (c_d), |A-B| (c_d)]. Copy A+B (and |A-B| when src has value_diff).
     dst.value_head.body[0].weight.zero_()
-    dst.value_head.body[0].weight[:, :c_s].copy_(src.value_head.body[0].weight)
+    if src.value_diff:
+        dst.value_head.body[0].weight[:, :c_s].copy_(src.value_head.body[0].weight[:, :c_s])
+        dst.value_head.body[0].weight[:, c_d:c_d + c_s].copy_(src.value_head.body[0].weight[:, c_s:2 * c_s])
+    else:
+        dst.value_head.body[0].weight[:, :c_s].copy_(src.value_head.body[0].weight)
     _copy_bn(dst.value_head.body[1], src.value_head.body[1])
     dst.value_head.body_wdl.load_state_dict(src.value_head.body_wdl.state_dict())
     dst.value_head.body_plys.load_state_dict(src.value_head.body_plys.state_dict())
