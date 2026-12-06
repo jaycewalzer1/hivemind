@@ -478,8 +478,9 @@ def main():
     widen.add_argument("--artifacts", type=Path, default=PROJECT_ROOT / "artifacts" / "distill")
     widen.add_argument("--positions", type=int, default=300)
     widen.add_argument("--seed", type=int, default=0)
-    v9 = sub.add_parser("init-v9", help="v9: embed it13 into twin-m-v9 (.pt, .onnx, -fp32.onnx) with step-0 parity")
-    v9.add_argument("--name", default="twin-m-v9")
+    v9 = sub.add_parser("init-v9", help="v9: embed it13 into twin-s-v9 or twin-m-v9 (.pt, .onnx, -fp32.onnx) with step-0 parity")
+    v9.add_argument("--size", choices=("twin-s", "twin-m"), default="twin-s")
+    v9.add_argument("--name", default=None)
     v9.add_argument("--models", type=Path, default=MODEL_DIRECTORY)
     v9.add_argument("--artifacts", type=Path, default=PROJECT_ROOT / "artifacts" / "distill")
     v9.add_argument("--positions", type=int, default=128)
@@ -495,10 +496,12 @@ def main():
         from hivemind import v9_arch
         from hivemind.cli.fetch_network import fetch_network
 
+        name = args.name or f"{args.size}-v9"
         checkpoint = fetch_network("clock-it13-checkpoint", args.artifacts.resolve() / "twin-s-clock-it13")
-        record = v9_arch.init_v9(checkpoint, args.artifacts.resolve() / args.name, args.models.resolve(),
-                                 name=args.name, positions=args.positions, seed=args.seed,
-                                 optimistic_policy_head=not args.no_optimistic_head)
+        record = v9_arch.init_v9(checkpoint, args.artifacts.resolve() / name, args.models.resolve(),
+                                 name=name, positions=args.positions, seed=args.seed,
+                                 optimistic_policy_head=not args.no_optimistic_head,
+                                 size=args.size)
         print(json.dumps(record, indent=1))
         return
     if args.command == "widen":

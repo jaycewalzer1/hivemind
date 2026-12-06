@@ -22,7 +22,11 @@ def test_embed_s_to_v9_preserves_outputs_and_has_nonzero_gradients(tmp_path):
     ckpt_path = tmp_path / "narrow.pt"
     torch.save({"model": narrow.state_dict(), "size": "twin-s", "variant": {}}, ckpt_path)
 
-    _, v9, variant = v9_arch.embed_s_to_v9(ckpt_path, seed=11, optimistic_policy_head=True)
+    _, v9_s, var_s = v9_arch.embed_s_to_v9(ckpt_path, seed=11, optimistic_policy_head=True, size="twin-s")
+    v9_s.eval()
+    assert var_s["blocks"] == 8 and var_s["mid_attention"] is True and var_s["value_diff"] is True
+
+    _, v9, variant = v9_arch.embed_s_to_v9(ckpt_path, seed=11, optimistic_policy_head=True, size="twin-m")
     v9.eval()
     params = sum(p.numel() for p in v9.parameters())
     assert 2_000_000 <= params <= 4_000_000, f"unexpected param count {params}"
@@ -40,11 +44,14 @@ def test_embed_s_to_v9_preserves_outputs_and_has_nonzero_gradients(tmp_path):
         wide_x = torch.from_numpy(wide_x)
     with torch.no_grad():
         ref = v9_arch._torch_eval_outputs(narrow, narrow_x)
+        ours_s = v9_arch._torch_eval_outputs(v9_s, wide_x)
         ours = v9_arch._torch_eval_outputs(v9, wide_x)
         _, aux = v9.forward_with_aux(wide_x, optimistic_policy=True)
     for key in v9_arch.OUTPUTS:
+        diff_s = float(np.abs(ref[key] - ours_s[key]).max())
         diff = float(np.abs(ref[key] - ours[key]).max())
-        assert diff <= 1e-5, f"output {key} differed by {diff}"
+        assert diff_s <= 1e-5, f"twin-s-v9 output {key} differed by {diff_s}"
+        assert diff <= 1e-5, f"twin-m-v9 output {key} differed by {diff}"
     assert float(np.abs(ours["arrivals"]).max()) == 0.0
     assert float(np.abs(ours["wait"]).max()) == 0.0
     assert aux["optimistic_policy"][0].shape == torch.Size(ref["pi_a"].shape)

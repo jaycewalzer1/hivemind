@@ -23,10 +23,10 @@ from hivemind.constants import NUM_WIDE_CHANNELS, NUM_WIDE_CHANNELS_PER_BOARD
 from hivemind.think import INITIAL_LOGIT
 from hivemind.wide import OUTPUTS, _convert_fp32, narrow_inputs, parity_inputs
 
-V9_NAME = "twin-m-v9"
-V9_SIZE = "twin-m"
-V9_VARIANT = {
-    "blocks": 9,
+V9_NAME = "twin-s-v9"
+V9_SIZE = "twin-s"
+V9_BLOCKS = {"twin-s": 8, "twin-m": 9}
+V9_BASE_VARIANT = {
     "attention_dim": 96,
     "mid_attention": True,
     "value_diff": True,
@@ -37,6 +37,7 @@ V9_VARIANT = {
     "think_gain": True,
     "think_gain_timing": True,
 }
+V9_VARIANT = {"blocks": V9_BLOCKS[V9_SIZE], **V9_BASE_VARIANT}
 TORCH_TOLERANCE = 1e-5
 ONNX_TOLERANCE = 1e-4
 LOGIT_TOLERANCE = 1e-3
@@ -60,21 +61,24 @@ def _copy_bn(dst_bn, src_bn):
 
 
 @torch.no_grad()
-def embed_s_to_v9(source_checkpoint, seed=0, optimistic_policy_head=False):
-    """Build a twin-m-v9 TwinBoardNet whose step-0 outputs match `source_checkpoint`
-    (twin-s-clock-it13) while activating symmetry-broken wider channels (128..191),
-    a 9th residual block, mid-trunk cross-board attention, and |A - B| value features."""
+def embed_s_to_v9(source_checkpoint, seed=0, optimistic_policy_head=False, size=V9_SIZE):
+    """Build a v9 TwinBoardNet (`twin-s` fast TensorRT default or `twin-m` wider/deeper)
+    whose step-0 outputs match `source_checkpoint` (twin-s-clock-it13) while activating
+    dual cross-board attention (`mid_attention`), `|A - B|` value features (`value_diff`),
+    wide 130 planes, arrivals, wait, think_gain(timing), and optional optimistic policy."""
+    if size not in V9_BLOCKS:
+        raise ValueError(f"embed_s_to_v9 supports size in {tuple(V9_BLOCKS)}, got {size!r}")
     torch.manual_seed(seed)
     src, src_size, _ = load_twin_board_checkpoint(source_checkpoint, wide=True, think_gain=False,
                                                   wait_head=False, opp_reply_head=False,
                                                   final_material_head=False, optimistic_policy_head=False)
     if src_size != "twin-s":
         raise ValueError(f"embed_s_to_v9 expects a twin-s source checkpoint, got {src_size!r}")
-    variant = dict(V9_VARIANT)
+    variant = {"blocks": V9_BLOCKS[size], **V9_BASE_VARIANT}
     if optimistic_policy_head:
         variant["optimistic_policy_head"] = True
     torch.manual_seed(seed + 17)
-    dst = get_twin_board_model(V9_SIZE, **variant)
+    dst = get_twin_board_model(size, **variant)
 
     c_s = src.stem.body[0].out_channels
     op_s = src.blocks[0].body[0].out_channels
@@ -182,19 +186,22 @@ def _onnx_eval_outputs(path, planes):
     return dict(zip(names, session.run(None, {"data": planes.numpy()})))
 
 
-def init_v9(checkpoint, out_dir, models_dir, name=V9_NAME, positions=128, seed=0,
-            optimistic_policy_head=True):
+def init_v9(checkpoint, out_dir, models_dir, name=None, positions=128, seed=0,
+            optimistic_policy_head=True, size=V9_SIZE):
     """Create the v9 wide TwinBoardNet checkpoint and ONNX models from `checkpoint`
     (twin-s-clock-it13.pt), verify step-0 parity against narrow it13, and write metadata."""
     from hivemind.distill.train import export
 
+    if name is None:
+        name = f"{size}-v9"
     checkpoint, out_dir, models_dir = Path(checkpoint), Path(out_dir), Path(models_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
 
     narrow, _, narrow_variant = load_twin_board_checkpoint(checkpoint, wide=False)
     _, v9_model, v9_variant = embed_s_to_v9(checkpoint, seed=seed,
-                                            optimistic_policy_head=optimistic_policy_head)
+                                            optimistic_policy_head=optimistic_policy_head,
+                                            size=size)
     narrow.eval()
     v9_model.eval()
     if v9_model.planes_per_board * 2 != NUM_WIDE_CHANNELS:
@@ -205,7 +212,7 @@ def init_v9(checkpoint, out_dir, models_dir, name=V9_NAME, positions=128, seed=0
     fp32_path = models_dir / f"{name}-fp32.onnx"
     torch.save({
         "model": v9_model.state_dict(),
-        "size": V9_SIZE,
+        "size": size,
         "variant": v9_variant,
         "embedded_from": {"path": str(checkpoint), "sha256": sha256(checkpoint)},
     }, pt_path)
@@ -222,7 +229,7 @@ def init_v9(checkpoint, out_dir, models_dir, name=V9_NAME, positions=128, seed=0
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        export(out_dir, V9_SIZE, checkpoint_name=pt_path.name, path=onnx_path,
+        export(out_dir, size, checkpoint_name=pt_path.name, path=onnx_path,
                fp32_path=tmp / "v9-exact.onnx", optimistic_blend=0.0)
         _convert_fp32(onnx_path, fp32_path)
         torch.save({"model": narrow.state_dict(), "size": "twin-s", "variant": narrow_variant},
@@ -242,7 +249,7 @@ def init_v9(checkpoint, out_dir, models_dir, name=V9_NAME, positions=128, seed=0
     params = sum(p.numel() for p in v9_model.parameters())
     record = {
         "network": name,
-        "size": V9_SIZE,
+        "size": size,
         "variant": v9_variant,
         "parameters": int(params),
         "embedded_from": {"path": str(checkpoint), "sha256": sha256(checkpoint)},
