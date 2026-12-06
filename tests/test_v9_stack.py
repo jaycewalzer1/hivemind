@@ -87,6 +87,16 @@ def test_embed_s_to_v9_preserves_outputs_and_has_nonzero_gradients(tmp_path):
     assert float(v9.stem.body[0].weight.grad[128:, :].abs().max()) > 0.0
     assert float(v9.blocks[8].body[0].weight.grad.abs().max()) > 0.0
 
+    # Verify clock-it13 style source (twin-s-noattn: attention_dim=0) + full ONNX init_v9 parity
+    noattn = get_twin_board_model("twin-s", attention_dim=0).eval()
+    noattn_ckpt = tmp_path / "it13_noattn.pt"
+    torch.save({"model": noattn.state_dict(), "size": "twin-s", "variant": {"attention_dim": 0}}, noattn_ckpt)
+    rec = v9_arch.init_v9(noattn_ckpt, tmp_path / "distill", tmp_path / "models",
+                          name="twin-s-v9", positions=8, seed=3, size="twin-s")
+    assert rec["variant"]["attention_style"] == "lite"
+    assert rec["variant"]["mid_attention"] is True
+    assert max(rec["parity"]["torch"][k] for k in v9_arch.OUTPUTS) <= 1e-5
+
     # Verify _OptimisticExportWrapper blends cleanly
     v9.eval()
     wrapped = _OptimisticExportWrapper(v9, 0.25)

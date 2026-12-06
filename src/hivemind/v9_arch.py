@@ -27,10 +27,10 @@ V9_NAME = "twin-s-v9"
 V9_SIZE = "twin-s"
 V9_BLOCKS = {"twin-s": 8, "twin-m": 9}
 V9_BASE_VARIANT = {
-    "attention_dim": 96,
+    "attention_dim": 64,
     "mid_attention": True,
     "value_diff": True,
-    "attention_style": "full",
+    "attention_style": "lite",
     "planes_per_board": NUM_WIDE_CHANNELS_PER_BOARD,
     "arrivals": True,
     "wait_head": True,
@@ -75,6 +75,9 @@ def embed_s_to_v9(source_checkpoint, seed=0, optimistic_policy_head=False, size=
     if src_size != "twin-s":
         raise ValueError(f"embed_s_to_v9 expects a twin-s source checkpoint, got {src_size!r}")
     variant = {"blocks": V9_BLOCKS[size], **V9_BASE_VARIANT}
+    if src.attention is not None:
+        variant["attention_dim"] = src.attention.to_tokens[0].out_channels
+        variant["attention_style"] = "full" if hasattr(src.attention, "query_norm") else "lite"
     if optimistic_policy_head:
         variant["optimistic_policy_head"] = True
     torch.manual_seed(seed + 17)
@@ -130,21 +133,25 @@ def embed_s_to_v9(source_checkpoint, seed=0, optimistic_policy_head=False, size=
         de.message[2].bias[:c_s].copy_(se.message[2].bias[:c_s])
         de.message[2].bias[c_d:c_d + c_s].copy_(se.message[2].bias[c_s:2 * c_s])
 
-    # 4. Final cross-board attention (mid_attention already starts at identity).
+    # 4. Final cross-board attention (when src is twin-s-noattn like clock-it13, da already
+    #    starts at exact identity via zero to_channels BN gamma/beta, just like mid_attention).
     sa, da = src.attention, dst.attention
-    da.to_tokens[0].weight[:, :c_s].copy_(sa.to_tokens[0].weight)
-    da.to_tokens[0].weight[:, c_s:].zero_()
-    _copy_bn(da.to_tokens[1], sa.to_tokens[1])
-    da.position.copy_(sa.position)
-    da.query_norm.load_state_dict(sa.query_norm.state_dict())
-    da.memory_norm.load_state_dict(sa.memory_norm.state_dict())
-    da.attention.load_state_dict(sa.attention.state_dict())
-    da.mlp_norm.load_state_dict(sa.mlp_norm.state_dict())
-    da.mlp.load_state_dict(sa.mlp.state_dict())
-    da.to_channels[0].weight[:c_s].copy_(sa.to_channels[0].weight)
-    _copy_bn(da.to_channels[1], sa.to_channels[1])
-    da.to_channels[1].weight[c_s:].zero_()
-    da.to_channels[1].bias[c_s:].zero_()
+    if sa is not None and da is not None and type(sa) is type(da) and (
+            da.to_tokens[0].out_channels == sa.to_tokens[0].out_channels):
+        da.to_tokens[0].weight[:, :c_s].copy_(sa.to_tokens[0].weight)
+        da.to_tokens[0].weight[:, c_s:].zero_()
+        _copy_bn(da.to_tokens[1], sa.to_tokens[1])
+        da.position.copy_(sa.position)
+        if hasattr(da, "query_norm"):
+            da.query_norm.load_state_dict(sa.query_norm.state_dict())
+            da.memory_norm.load_state_dict(sa.memory_norm.state_dict())
+            da.mlp_norm.load_state_dict(sa.mlp_norm.state_dict())
+            da.mlp.load_state_dict(sa.mlp.state_dict())
+        da.attention.load_state_dict(sa.attention.state_dict())
+        da.to_channels[0].weight[:c_s].copy_(sa.to_channels[0].weight)
+        _copy_bn(da.to_channels[1], sa.to_channels[1])
+        da.to_channels[1].weight[c_s:].zero_()
+        da.to_channels[1].bias[c_s:].zero_()
 
     # 5. Policy head (and optional optimistic policy head seeded from it13's policy).
     c_p = src.policy_head.body[0].out_channels
