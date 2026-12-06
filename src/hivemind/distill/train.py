@@ -40,7 +40,7 @@ from hivemind.paths import PROJECT_ROOT
 
 
 TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "think_gain", "wait", "kl_anchor",
-         "opp_reply", "pass_anchor", "final_material")
+         "opp_reply", "pass_anchor", "final_material", "optimistic_policy")
 # Wave 2b arrivals loss: per piece type P, N, B, R, Q, the same in all four
 # pockets; a lost queen in a partner's pocket matters most.
 ARRIVALS_TYPE_WEIGHTS = (1.0, 2.0, 2.0, 2.0, 4.0)
@@ -76,6 +76,8 @@ STRENGTH_TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrival
 DEFAULT_OPP_REPLY_WEIGHT = 0.15
 # Rank 7's other half: the end-of-game material/pocket term's weight when on (small: an auxiliary regression).
 DEFAULT_FINAL_MATERIAL_WEIGHT = 0.1
+# v9 KataGo optimistic policy head's default loss weight when on.
+DEFAULT_OPTIMISTIC_POLICY_WEIGHT = 0.5
 
 
 class Heads:
@@ -101,6 +103,8 @@ class Heads:
         # Rank 6 with a stored prior (--surprise-stored-prior): the KL against the record's own root prior where the
         # record has one (hivemind.distill.record_prior), the recomputed prior (self.prior) elsewhere.
         self.stored_prior = False
+        # v9 KataGo optimistic policy head: upweights policy targets on rows with positive value surprise.
+        self.optimistic_policy = False
 
 
 def opp_reply_loss(logits, targets):
@@ -121,6 +125,29 @@ def final_material_loss(predicted, target, mask):
     """The end-of-game material/pocket term: per row the mean squared error over the 40 values (counts / 8,
     hivemind.distill.final_material), and the row's label mask."""
     return ((predicted.float() - target.float()) ** 2).mean(1), mask.float()
+
+
+def optimistic_policy_loss(opt_logits, policies, value_pred, value_target):
+    """KataGo optimistic policy loss: cross-entropy over legal moves weighted by
+    positive value surprise sigmoid(3 * (z_val - 1.2)), where
+    z_val = (value_target - value_pred.detach()) / rms_error."""
+    with torch.no_grad():
+        residual = (value_target.float() - value_pred.detach().float().squeeze(1)).clamp(-2.0, 2.0)
+        finite = torch.isfinite(residual)
+        residual = torch.where(finite, residual, torch.zeros_like(residual))
+        sigma = torch.sqrt((residual ** 2).mean().clamp_min(1e-4))
+        z = (residual / sigma).clamp(-5.0, 5.0)
+        opt_w = torch.sigmoid(3.0 * (z - 1.2))
+        opt_w = opt_w / opt_w.mean().clamp_min(1e-6)
+    losses, valids = [], []
+    for logits, (target, legal, mask) in zip(opt_logits, policies):
+        log_probs = F.log_softmax(logits.float().masked_fill(~legal, float("-inf")), dim=1)
+        ce = -torch.where(legal, target * log_probs, 0.0).sum(1)
+        losses.append(ce)
+        valids.append(mask.float() * opt_w)
+    loss, valid = torch.stack(losses, 1), torch.stack(valids, 1)
+    count = valid.sum(1)
+    return (loss * valid).sum(1) / count.clamp_min(1e-6), count
 
 
 def surprise_kl(policy_targets, prior_logits):
@@ -374,10 +401,14 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None, human=False):
     (Heads) adds --train-heads strength's non-pass policy, the wait term and
     the KL anchor; None is today's loss. `human` (--human-data): those rows' pass out of the policy loss
     (human_non_pass)."""
-    opp_reply, final_material = None, None
-    if heads is not None and heads.final_material:
-        outputs, aux = model.forward_with_aux(batch["planes"], opp_reply=heads.opp_reply, final_material=True)
-        opp_reply, final_material = aux.get("opp_reply"), aux["final_material"]
+    opp_reply, final_material, opt_policy = None, None, None
+    if heads is not None and (heads.final_material or heads.optimistic_policy):
+        outputs, aux = model.forward_with_aux(
+            batch["planes"], opp_reply=heads.opp_reply, final_material=heads.final_material,
+            optimistic_policy=heads.optimistic_policy)
+        opp_reply = aux.get("opp_reply")
+        final_material = aux.get("final_material")
+        opt_policy = aux.get("optimistic_policy")
     elif heads is not None and heads.opp_reply:
         outputs, opp_reply = model.forward_with_opp_reply(batch["planes"])
     else:
@@ -436,6 +467,8 @@ def _loss_rows(model, batch, q_blend=0.0, heads=None, human=False):
     if final_material is not None and "final_material" in batch:
         per_row["final_material"] = final_material_loss(final_material, batch["final_material"],
                                                         batch["has_final_material"])
+    if opt_policy is not None:
+        per_row["optimistic_policy"] = optimistic_policy_loss(opt_policy, policies, value, batch["value"])
     return per_row, (value, policy_a, policy_b)
 
 
@@ -524,7 +557,7 @@ def evaluate(model, dataset, weights, batch_size=2048, heads=None):
 # The arrivals head (wave 2b) and the think_gain head (spec v7) start from
 # zero, so they train at the heads' rate.
 HEADS = ("policy_head.", "value_head.", "arrivals_head.", "think_gain_head.", "wait_head.", "opp_reply_head.",
-         "final_material_head.")
+         "final_material_head.", "optimistic_policy_head.")
 
 
 def parameter_groups(model, lr, trunk_lr=None):
@@ -587,7 +620,7 @@ def frozen_policy_net(source, model, flag):
     """(network, narrow) for the KL anchor's kind of side network: the checkpoint at `source` without the
     optional heads, frozen and in eval mode; narrow when it reads the narrow planes of a wide model's inputs."""
     net = load_twin_board_checkpoint(source, think_gain=False, wait_head=False, opp_reply_head=False,
-                                     final_material_head=False)[0].eval()
+                                     final_material_head=False, optimistic_policy_head=False)[0].eval()
     for parameter in net.parameters():
         parameter.requires_grad_(False)
     if net.planes_per_board == model.planes_per_board:
@@ -727,6 +760,15 @@ def main():
     group.add_argument("--final-material-weight", type=float, default=None,
                        help=f"Weight of the final material term (default {DEFAULT_FINAL_MATERIAL_WEIGHT}; needs "
                             f"--final-material-head)")
+    group.add_argument("--optimistic-policy-head", action="store_true",
+                       help="v9 KataGo optimistic policy head: train an auxiliary policy head upweighted on "
+                            "positive value-surprise rows; blended into pi_a/pi_b at export when --optimistic-blend > 0")
+    group.add_argument("--optimistic-policy-weight", type=float, default=None,
+                       help=f"Weight of the optimistic policy term (default {DEFAULT_OPTIMISTIC_POLICY_WEIGHT}; needs "
+                            f"--optimistic-policy-head)")
+    group.add_argument("--optimistic-blend", type=float, default=0.0,
+                       help="At ONNX export, blend W * optimistic_policy + (1 - W) * policy into pi_a/pi_b "
+                            "(0 = off, drops optimistic_policy_head as training-only)")
     group.add_argument("--surprise-weight", type=float, default=0.0, metavar="S",
                        help="Rank 6: weight search rows that carry a policy by (1 - S) + S * KL(target || prior) / "
                             "batch mean, the prior recomputed by --surprise-prior. 0 (default): off")
@@ -780,6 +822,12 @@ def main():
         parser.error("--final-material-weight needs --final-material-head and must be >= 0")
     if args.final_material_head and args.train_heads == "time":
         parser.error("--final-material-head trains the trunk: not with --train-heads time")
+    if args.optimistic_policy_weight is not None and (not args.optimistic_policy_head or args.optimistic_policy_weight < 0):
+        parser.error("--optimistic-policy-weight needs --optimistic-policy-head and must be >= 0")
+    if not 0.0 <= args.optimistic_blend <= 1.0:
+        parser.error("--optimistic-blend must be in [0, 1]")
+    if args.optimistic_policy_head and args.train_heads == "time":
+        parser.error("--optimistic-policy-head trains the trunk: not with --train-heads time")
 
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -846,7 +894,8 @@ def main():
             **({"think_gain_timing": True} if args.think_timing else {}),
             **({"wait_head": True} if args.wait_head else {}),
             **({"opp_reply_head": True} if args.opp_reply_head else {}),
-            **({"final_material_head": True} if args.final_material_head else {}))
+            **({"final_material_head": True} if args.final_material_head else {}),
+            **({"optimistic_policy_head": True} if args.optimistic_policy_head else {}))
         print(f"starting from {args.init} ({size}, {variant})", flush=True)
     else:
         if args.wide:
@@ -861,6 +910,8 @@ def main():
             variant.update(opp_reply_head=True)
         if args.final_material_head:
             variant.update(final_material_head=True)
+        if args.optimistic_policy_head:
+            variant.update(optimistic_policy_head=True)
         model = get_twin_board_model(size, **variant)
     planes_layout = layout(model)
     heads = None
@@ -868,7 +919,7 @@ def main():
     if args.train_heads == "time" and not has_wait and getattr(model, "think_gain_head", None) is None:
         parser.error("--train-heads time needs a wait or think_gain head (--wait-head, --think-weight > 0)")
     if (args.train_heads != "all" or has_wait or args.kl_anchor_weight or args.opp_reply_head or args.surprise_weight
-            or args.final_material_head):
+            or args.final_material_head or args.optimistic_policy_head):
         wait_weight = 1.0 if args.wait_weight is None else args.wait_weight
         weights = head_weights(weights, args.train_heads, wait_weight)
         for table in weights.values():
@@ -917,6 +968,13 @@ def main():
             for table in weights.values():
                 table["final_material"] = material_weight
             print(f"final material head at weight {material_weight} (not exported)", flush=True)
+        if args.optimistic_policy_head:
+            heads.optimistic_policy = True
+            opt_weight = (DEFAULT_OPTIMISTIC_POLICY_WEIGHT if args.optimistic_policy_weight is None
+                          else args.optimistic_policy_weight)
+            for table in weights.values():
+                table["optimistic_policy"] = opt_weight
+            print(f"optimistic policy head at weight {opt_weight} (export blend {args.optimistic_blend})", flush=True)
         if args.surprise_weight:
             prior_source = args.surprise_prior or args.init
             heads.surprise = args.surprise_weight
@@ -1102,7 +1160,7 @@ def main():
 
     torch.save({"model": model.state_dict(), "size": size, "variant": variant}, args.out / "last.pt")
     (args.out / "history.json").write_text(json.dumps(history, indent=1))
-    export(args.out, size, checkpoint_name=f"{args.export}.pt")
+    export(args.out, size, checkpoint_name=f"{args.export}.pt", optimistic_blend=args.optimistic_blend)
 
 
 OUTPUT_NAMES = ("value", "pi_a", "pi_b", "auxiliary_out", "wdl_out", "moves_left")
@@ -1118,7 +1176,24 @@ THINK_GAIN_OUTPUT = "think_gain"
 WAIT_OUTPUT = "wait"
 
 
-def export(out, size, checkpoint_name="best.pt", path=None, fp32_path=None):
+class _OptimisticExportWrapper(torch.nn.Module):
+    """Wraps a TwinBoardNet to blend optimistic_policy_head into pi_a/pi_b at ONNX export."""
+
+    def __init__(self, model, blend):
+        super().__init__()
+        self.model = model
+        self.blend = float(blend)
+
+    def forward(self, x):
+        outputs, aux = self.model.forward_with_aux(x, optimistic_policy=True)
+        value, (pi_a, pi_b), auxiliary, wdl, plys = outputs[:5]
+        opt_a, opt_b = aux["optimistic_policy"]
+        w = self.blend
+        blended = ((1.0 - w) * pi_a + w * opt_a, (1.0 - w) * pi_b + w * opt_b)
+        return (value, blended, auxiliary, wdl, plys) + outputs[5:]
+
+
+def export(out, size, checkpoint_name="best.pt", path=None, fp32_path=None, optimistic_blend=0.0):
     """ONNX export with the teacher's inputs and outputs (value, pi_a, pi_b,
     wdl_out, moves_left, arrivals for a wide network, wait and think_gain for
     a network with those heads); FP16 weights with
@@ -1129,16 +1204,19 @@ def export(out, size, checkpoint_name="best.pt", path=None, fp32_path=None):
 
     from hivemind.inference.onnx_graph import topologically_sort_graph
 
-    # The opponent-reply head (strength plan rank 7) is training only: never in the play network.
-    # So is the end-of-game material head (rank 7's other half).
-    model, size, _ = load_twin_board_checkpoint(out / checkpoint_name, opp_reply_head=False,
-                                                final_material_head=False)
+    # The opponent-reply and final-material heads are training only: never in the play network.
+    keep_opt = True if optimistic_blend > 0.0 else False
+    model, size, _ = load_twin_board_checkpoint(
+        out / checkpoint_name, opp_reply_head=False, final_material_head=False,
+        optimistic_policy_head=None if keep_opt else False)
     model.eval()
+    export_module = (_OptimisticExportWrapper(model, optimistic_blend).eval()
+                     if keep_opt and getattr(model, "optimistic_policy_head", None) is not None else model)
     names = (OUTPUT_NAMES + ((ARRIVALS_OUTPUT,) if model.arrivals_head is not None else ())
              + ((WAIT_OUTPUT,) if getattr(model, "wait_head", None) is not None else ())
              + ((THINK_GAIN_OUTPUT,) if getattr(model, "think_gain_head", None) is not None else ()))
     path = Path(path) if path else out / f"distill-{size}-v3.0.onnx"
-    torch.onnx.export(model, (torch.ones(1, 2 * model.planes_per_board, 8, 8),), str(path),
+    torch.onnx.export(export_module, (torch.ones(1, 2 * model.planes_per_board, 8, 8),), str(path),
                       input_names=["data"], output_names=list(names),
                       dynamic_axes={name: {0: "batch"} for name in ("data", *names)},
                       dynamo=False, export_params=True, opset_version=18,

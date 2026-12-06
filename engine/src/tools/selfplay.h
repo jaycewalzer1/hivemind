@@ -48,6 +48,7 @@ inline size_t pace_node_budget(const PaceSampling& pace, size_t baseNodes, doubl
 struct SearchObservation {
     int team = 0;               // 0 white, 1 black
     bool opponent = false;      // the league's opponent, on its own engines
+    bool opponentStockV3 = false;
     size_t jitteredNodes = 0;   // N: --nodes with its jitter
     size_t targetNodes = 0;     // the search's budget
     double k = 0.0;             // the team's pace (0 without pace mode)
@@ -151,6 +152,10 @@ struct SelfPlayConfig {
     // written. opponentK > 0 fixes the opponent team's pace (pace mode).
     int learnerTeam = -1;
     int32_t opponentK = 0;
+    // v9 (--opponent-stock-v3): the league opponent plays exact stock v3
+    // (DurativeTree false, SitGate true, SitPlane lead, v3 mate/50-move rules,
+    // narrow 78-plane network allowed alongside a wide learner). Off by default.
+    bool opponentStockV3 = false;
     // Scale each searched decision's budget by the think_gain head of the
     // deciding team's network (tools/think_policy.h): nodes, and in pace
     // mode the cost too. A network without the head searches at scale 1.
@@ -175,7 +180,8 @@ struct SelfPlayConfig {
     std::function<void(const SearchObservation&)> searchObserver;
 
     bool league_options_changed() const {
-        return pace.active() || thinkPolicy || learnerTeam != -1 || opponentK != 0;
+        return pace.active() || thinkPolicy || learnerTeam != -1 || opponentK != 0
+            || opponentStockV3;
     }
 
     size_t fast_nodes() const { return fastNodes == 0 ? nodes : fastNodes; }

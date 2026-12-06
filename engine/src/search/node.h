@@ -1050,6 +1050,12 @@ public:
         return allChildrenProof;
     }
 
+    /** Whether progressive widening still has unexpanded legal joint actions. */
+    bool has_unexpanded_candidates() const {
+        std::shared_lock<std::shared_mutex> guard(nodeMutex);
+        return candidateGenerator.hasNext();
+    }
+
     JointActionRules expanded_rules() const {
         std::shared_lock<std::shared_mutex> guard(nodeMutex);
         return candidateGenerator.actionRules();
@@ -1121,7 +1127,7 @@ public:
         valueSum.store(value, std::memory_order_relaxed);
     }
 
-    Stockfish::Color get_team_to_play() {
+    Stockfish::Color get_team_to_play() const {
         return teamToPlay;
     }
 

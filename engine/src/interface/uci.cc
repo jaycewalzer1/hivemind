@@ -637,6 +637,10 @@ void UCI::setoption(std::istringstream& is) {
                              " UseWaitHead changes nothing" << std::endl;
             }
         }
+    } else if (name == "SmartPruningPermille") {
+        const int permille = std::clamp(std::stoi(value), 0, 5000);
+        searchConfig.smartPruningPermille = permille;
+        std::cout << "info string SmartPruningPermille set to " << permille << std::endl;
     } else if (name == "PWMassNormalize") {
         if (value == "true" || value == "false") {
             searchConfig.pwMassNormalize = value == "true";
@@ -780,11 +784,13 @@ void UCI::setoption(std::istringstream& is) {
     } else if (name == "MaxMoveTimeMs") {
         maxMoveTimeMs = std::clamp(std::stoi(value), 0, 3600000);
         std::cout << "info string MaxMoveTimeMs set to " << maxMoveTimeMs << std::endl;
-    } else if (name == "DurativeTree" || name == "SitGate" || name == "FlagLoss"
-               || name == "InstantTransfer" || name == "MateRaceByLanding") {
+    } else if (name == "DurativeTree" || name == "RealJointTree" || name == "SitGate"
+               || name == "FlagLoss" || name == "InstantTransfer"
+               || name == "MateRaceByLanding") {
         if (value == "true" || value == "false") {
             const bool on = value == "true";
             if (name == "DurativeTree") durativeTree = on;
+            else if (name == "RealJointTree") realJointTree = on;
             else if (name == "SitGate") sitGate = on;
             else if (name == "FlagLoss") durativeConfig.flagLoss = on;
             else if (name == "InstantTransfer") durativeConfig.instantTransfer = on;
@@ -792,6 +798,11 @@ void UCI::setoption(std::istringstream& is) {
             std::cout << "info string " << name << " set to " << value << std::endl;
             if (name == "DurativeTree" && on && hybrid.mode != HybridMode::OFF) {
                 std::cout << "info string Hybrid acts only with DurativeTree false" << std::endl;
+            }
+            if ((name == "DurativeTree" || name == "RealJointTree")
+                && durativeTree && realJointTree) {
+                std::cout << "info string RealJointTree acts only with DurativeTree false"
+                          << std::endl;
             }
         }
     } else if (name == "SitPlane") {
@@ -829,12 +840,14 @@ void UCI::setoption(std::istringstream& is) {
     } else if (name == "PlanCarryPermille") {
         planCarryPermille = std::clamp(std::stoi(value), 0, 1000);
         std::cout << "info string PlanCarryPermille set to " << planCarryPermille << std::endl;
-    } else if (name == "OwnPaceBelowRoot" || name == "WaitNodeActingEval") {
-        // Diagnosis fixes D1 and D3 (docs/wave2_engine.md, "Diagnosis fixes").
+    } else if (name == "OwnPaceBelowRoot" || name == "WaitNodeActingEval"
+               || name == "CollapseWaitNodes") {
+        // Diagnosis fixes D1 and D3, plus v9 CollapseWaitNodes.
         if (value == "true" || value == "false") {
             const bool on = value == "true";
             if (name == "OwnPaceBelowRoot") durativeConfig.ownPaceBelowRoot = on;
-            else durativeConfig.waitNodeActingEval = on;
+            else if (name == "WaitNodeActingEval") durativeConfig.waitNodeActingEval = on;
+            else durativeConfig.collapseWaitNodes = on;
             std::cout << "info string " << name << " set to " << value << std::endl;
             if (on && !durativeTree) {
                 std::cout << "info string " << name << " acts only with DurativeTree true"
@@ -1004,12 +1017,12 @@ std::optional<TimeState> UCI::current_clock() const {
     const TimeState v3 = TimeState::clocked(
         teamSide, timeLeadMs, teamMoveTimeMs, opponentMoveTimeMs, rootMoveTimeMs)
         .with_sit_plane_always(sitPlaneAlways);
-    if (sitGate && !durativeTree) {
+    if (sitGate && !durativeTree && !realJointTree) {
         return v3;
     }
     const TimeState gated = v3.with_sit_gate(sitGate);
-    if (!durativeTree) {
-        // SitGate false without DurativeTree: the gate stays (TimeState::can_sit).
+    if (!durativeTree && !realJointTree) {
+        // SitGate false without DurativeTree or RealJointTree: the gate stays (TimeState::can_sit).
         return gated;
     }
     DurativeConfig config = durativeConfig;
@@ -1017,12 +1030,16 @@ std::optional<TimeState> UCI::current_clock() const {
     config.wideInputs = networkWide;
     // side_to_move is not const, though it only reads.
     Board& root = const_cast<Board&>(board);
+    if (!durativeTree && realJointTree) {
+        return TimeState::real_joint(gated, teamSide, root.side_to_move(BOARD_A),
+                                     root.side_to_move(BOARD_B), config);
+    }
     return TimeState::durative(gated, teamSide, root.side_to_move(BOARD_A),
                                root.side_to_move(BOARD_B), config);
 }
 
 std::optional<TimeState> UCI::current_hybrid_clock() const {
-    if (hybrid.mode == HybridMode::OFF || durativeTree || !clock_model_active()) {
+    if (hybrid.mode == HybridMode::OFF || durativeTree || realJointTree || !clock_model_active()) {
         return std::nullopt;
     }
     const TimeState v3 = TimeState::clocked(
@@ -1098,6 +1115,7 @@ void UCI::send_uci_response() {
     cout << "option name EnhancedChecksFirstVisit type check default false" << endl;
     cout << "option name RootEpsilonGreedyPermille type spin default 0 min 0 max 1000" << endl;
     cout << "option name UseWaitHead type check default false" << endl;
+    cout << "option name SmartPruningPermille type spin default 0 min 0 max 5000" << endl;
     cout << "option name MateProbe type check default "
          << (SearchParams::ENABLE_MATE_PROBE ? "true" : "false") << endl;
     cout << "option name FrozenRace type check default "
@@ -1146,6 +1164,7 @@ void UCI::send_uci_response() {
     cout << "option name RequireMoveOn type combo default none var none var A var B" << endl;
     // Wave 2 (docs/wave2_engine.md); every default is stock v3.0.3.
     cout << "option name DurativeTree type check default false" << endl;
+    cout << "option name RealJointTree type check default false" << endl;
     cout << "option name SitGate type check default true" << endl;
     cout << "option name SitPlane type combo default lead var lead var always" << endl;
     cout << "option name FlagLoss type check default false" << endl;
@@ -1168,6 +1187,7 @@ void UCI::send_uci_response() {
     // Diagnosis fixes (docs/wave2_engine.md); off by default.
     cout << "option name OwnPaceBelowRoot type check default false" << endl;
     cout << "option name WaitNodeActingEval type check default false" << endl;
+    cout << "option name CollapseWaitNodes type check default false" << endl;
     cout << "option name BlockableCheckNotMate type check default false" << endl;
     cout << "option name FiftyMoveDraw type check default true" << endl;
     // Spec v6, the hybrid (docs/custom_engine_spec_v6_hybrid.md); off by default.

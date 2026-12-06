@@ -340,11 +340,13 @@ V7_DEFAULTS = {"gate2": False, "gate2_script": None, "gate2_games": 400, "gate2_
                "gate2_rule": "sum", "gate2_min_gain": two_score.DEFAULT_MIN_GAIN,
                "gate2_promote_z": two_score.DEFAULT_PROMOTE_Z, "gate2_sprt_elo0": two_score.SPRT_ELO0,
                "gate2_sprt_elo1": two_score.SPRT_ELO1, "gate2_sprt_alpha": two_score.SPRT_ALPHA,
-               "gate2_sprt_beta": two_score.SPRT_BETA, "gate2_game_rules": "v3"}
+               "gate2_sprt_beta": two_score.SPRT_BETA, "gate2_game_rules": "v3",
+               "gate2_free_smart_pruning": 0}
 GATE2_ARMS = "equal free"
 # --gate2-rule: the knobs of each rule other than sum (none of them is read under sum).
 GATE2_RULE_KNOBS = {"equal_first": ("gate2_min_gain", "gate2_promote_z"),
                     "time_first": ("gate2_min_gain", "gate2_promote_z"),
+                    "dual": ("gate2_min_gain", "gate2_promote_z"),
                     "sprt": ("gate2_sprt_elo0", "gate2_sprt_elo1", "gate2_sprt_alpha", "gate2_sprt_beta")}
 
 
@@ -711,8 +713,15 @@ class Loop:
         league = planned is not None and self.balance_segments() is None
         cap = [] if spec is None else self.segment_args(spec, records)
         # --think-*: the think policy's engine flags (and the state dump for labels), never for validation.
+        # Equal-pace dual-regime segments keep state dumping for think_labels, without --think-policy scaling.
         think = ([str(a).replace("{segment_dir}", str(records)) for a in hook("think").selfplay_args(self.args)]
                  if self.option("think_on") and name != "val" else [])
+        if think and ((spec or {}).get("league") or {}).get("equal_pace"):
+            filtered_think = []
+            for flag, value in zip(think[::2], think[1::2]):
+                if flag != "--think-policy":
+                    filtered_think += [flag, value]
+            think = filtered_think
         self.log(f"it{self.n} self-play {name}: {'resuming ' if resuming else ''}{games} games, "
                  f"seed {seed}" + (f" ({self.owner})" if self.option("shared_selfplay") else "")
                  + ("" if spec is None else f", {'league' if league else 'search balance arm'} {spec['theta']}"
@@ -1491,7 +1500,9 @@ class Loop:
                 "equal_k": self.option("gate2_equal_k"), "seed_base": self.option("gate2_seed_base"),
                 "opp_sit": self.option("gate2_opp_sit"), "arms": GATE2_ARMS.split(),
                 # --gate2-game-rules real: the script's GATE2_RULES=real, which it records only when real
-                **({"rules": "real"} if self.option("gate2_game_rules") == "real" else {})}
+                **({"rules": "real"} if self.option("gate2_game_rules") == "real" else {}),
+                **({"free_smart_pruning": self.option("gate2_free_smart_pruning")}
+                   if self.option("gate2_free_smart_pruning") > 0 else {})}
 
     def gate2_rule(self):
         """--gate2-rule and its knobs: ("sum", {}) by default, else (rule, {knob: value}) as the markers keep them."""
@@ -1531,7 +1542,10 @@ class Loop:
                "GATE2_BASE_MS": str(settings["base_ms"]), "GATE2_FREE_K": str(settings["free_k"]),
                "GATE2_EQUAL_K": str(settings["equal_k"]), "GATE2_SEED_BASE": str(settings["seed_base"]),
                "GATE2_OPP_SIT": settings["opp_sit"], "GATE2_ARMS": " ".join(arms) if arms else GATE2_ARMS,
-               **({"GATE2_RULES": settings["rules"]} if "rules" in settings else {}), **(extra_env or {})}
+               **({"GATE2_RULES": settings["rules"]} if "rules" in settings else {}),
+               **({"GATE2_FREE_SMART_PRUNING": str(settings["free_smart_pruning"])}
+                  if "free_smart_pruning" in settings else {}),
+               **(extra_env or {})}
         try:
             result = subprocess.run(["bash", str(script), str(self.runs.parent), label, str(onnx)],
                                     cwd=script.parent.parent, env=env, capture_output=True, text=True)
@@ -2455,6 +2469,9 @@ def main():
                         help="With --gate2, the rules the gate's games are played under: the script's GATE2_RULES "
                              "(real: arena.sim.RULES_REAL, talisman docs/real_rules.md), recorded in settings.json "
                              "only when real (default: %(default)s)")
+    parser.add_argument("--gate2-free-smart-pruning", type=int, default=0,
+                        help="v9: UCI SmartPruningPermille on the gate's free arm only (equal stays at 0 for pure "
+                             "forced equal pace; default 0 = off)")
     wave2.add_arguments(parser)
     # Spec v7 hooks: --league/--pace (hivemind.league) and --think-* (hivemind.think) add their own flags.
     modules = hook_modules(sys.argv[1:])
@@ -2559,17 +2576,21 @@ def main():
             parser.error("--gate2-min-pairs is more pairs than --gate2-games plays")
         if not (args.gate2_drop_margin >= 0 and args.gate2_poll_s >= 0 and args.gate2_timeout_h > 0):
             parser.error("--gate2-drop-margin and --gate2-poll-s must be non-negative, --gate2-timeout-h positive")
-        if getattr(args, "real_rules", False) and args.gate2_game_rules != "real":
+        if (getattr(args, "real_rules", False) or getattr(args, "real_joint_rules", False)) \
+                and args.gate2_game_rules != "real":
             # the v3 games adjudicate a mutual sit after 5 s (talisman docs/real_rules.md A8): never under real rules
-            parser.error("--real-rules with --gate2 needs --gate2-game-rules real (the gate's games under v3 rules "
-                         "would decide the promotions)")
+            rule_flag = "--real-rules" if getattr(args, "real_rules", False) else "--real-joint-rules"
+            parser.error(f"{rule_flag} with --gate2 needs --gate2-game-rules real (the gate's "
+                         "games under v3 rules would decide the promotions)")
+        if not 0 <= args.gate2_free_smart_pruning <= 5000:
+            parser.error("--gate2-free-smart-pruning must be in 0..5000")
         own = GATE2_RULE_KNOBS.get(args.gate2_rule, ())
         stray = list(dict.fromkeys(f"--{name.replace('_', '-')}" for rule, names in GATE2_RULE_KNOBS.items()
                                    if rule != args.gate2_rule for name in names
                                    if name not in own and getattr(args, name) != parser.get_default(name)))
         if stray:
             parser.error(f"{', '.join(stray)} need the --gate2-rule they belong to")
-        if args.gate2_rule in ("equal_first", "time_first"):
+        if args.gate2_rule in ("equal_first", "time_first", "dual"):
             if getattr(args, "exploit", None):
                 parser.error(f"--gate2-rule {args.gate2_rule} does not go with --exploit (its gate decides on one "
                              "arm)")

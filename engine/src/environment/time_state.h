@@ -79,6 +79,10 @@ struct DurativeConfig {
     // of from the waiting team (the network's value carries a tempo bonus
     // for the team to play). Read by the search, not by the clock.
     bool waitNodeActingEval = false;
+    // v9 (UCI CollapseWaitNodes): forced-wait nodes in a durative tree are
+    // expanded inline with their single (pass, pass) edge during selection
+    // instead of consuming an NN inference slot. Off by default.
+    bool collapseWaitNodes = false;
 };
 
 /**
@@ -238,6 +242,7 @@ public:
             }
         }
         d.waitNodeActingEval = config.waitNodeActingEval;
+        d.collapseWaitNodes = config.collapseWaitNodes;
         for (int board = 0; board < 2; ++board) {
             const int seat = seat_of(board, d.side[board]);
             if (team_of_seat(seat) == rootTeam) {
@@ -290,8 +295,27 @@ public:
         return state;
     }
 
+    /**
+     * @brief v9 real-rules joint tree (UCI RealJointTree): keeps v3's joint
+     * team-alternating expansion (!is_durative()) while tracking the four real
+     * seat clocks, wide timing planes, FlagLoss, and two-ply mutual-pass
+     * sit-off resolution (when neither team makes a board move across
+     * consecutive plies, the lower running clock flags first).
+     */
+    static TimeState real_joint(const TimeState& base, Stockfish::Color rootTeam,
+                                Stockfish::Color sideA, Stockfish::Color sideB,
+                                const DurativeConfig& config) {
+        TimeState state = durative(base, rootTeam, sideA, sideB, config);
+        state.durative_.active = false;
+        state.durative_.collapseWaitNodes = false;
+        state.durative_.realJointFlags = REAL_JOINT_ACTIVE;
+        return state;
+    }
+
     bool is_clocked() const { return clocked_; }
     bool is_durative() const { return durative_.active; }
+    bool is_real_joint() const { return (durative_.realJointFlags & REAL_JOINT_ACTIVE) != 0; }
+    bool last_ply_no_move() const { return (durative_.realJointFlags & REAL_JOINT_NO_MOVE) != 0; }
 
     /**
      * @brief This state with upstream's hard sit gate (can_sit = lead > 0)
@@ -384,8 +408,11 @@ public:
 
     /** Whether @p team may sit: wait on a board instead of moving there. */
     bool can_sit(Stockfish::Color team) const {
-        if (sitGate_ || !durative_.active) {
+        if (sitGate_ || (!durative_.active && !is_real_joint())) {
             return lead_ms(team) > 0;
+        }
+        if (is_real_joint()) {
+            return true;
         }
         return !sit_off_forces_move(team);
     }
@@ -431,6 +458,19 @@ public:
             nextMoveTeam_ = Stockfish::WHITE;
             nextMoveTimeMs_ = 0;
         }
+        if (is_real_joint()) {
+            durative_.atRoot = false;
+            if (actingTeamOnBothBoards) {
+                for (int seat = 0; seat < 4; ++seat) {
+                    if (team_of_seat(seat) == actingTeam) {
+                        charge_late(seat, static_cast<int32_t>(
+                            std::min<int64_t>(cost, MAX_LEAD_MS)));
+                    }
+                }
+                sync_lead();
+            }
+            return;
+        }
         if (!clocked_ || !actingTeamOnBothBoards) {
             return;
         }
@@ -443,6 +483,146 @@ public:
     TimeState after(Stockfish::Color actingTeam, bool actingTeamOnBothBoards) const {
         TimeState next = *this;
         next.advance(actingTeam, actingTeamOnBothBoards);
+        return next;
+    }
+
+    /**
+     * @brief Charge a joint action in a RealJointTree search.
+     *
+     * Moving seats pay their action time (and flip their board's side to move);
+     * a pure pass ticks both running clocks by min(waitA, waitB) on the first
+     * pass, and if the other team immediately passes back (two consecutive
+     * plies with no board move) resolves the mutual sit-off by which on-turn
+     * clock runs out first.
+     */
+    void advance_real_joint(Stockfish::Color actingTeam, bool movedA, bool movedB,
+                            Stockfish::PieceType handA = Stockfish::NO_PIECE_TYPE,
+                            Stockfish::PieceType handB = Stockfish::NO_PIECE_TYPE) {
+        hybridEvent_ = 0;
+        hybridBelowSit_ = false;
+        Durative& d = durative_;
+        if (!is_real_joint() || d.outcome != Outcome::NONE) {
+            return;
+        }
+        const bool rootAction = d.atRoot;
+        d.atRoot = false;
+        d.atRootBefore = false;
+        const int seatA = seat_of(BOARD_A_IDX, d.side[BOARD_A_IDX]);
+        const int seatB = seat_of(BOARD_B_IDX, d.side[BOARD_B_IDX]);
+        const bool ownA = team_of_seat(seatA) == actingTeam;
+        const bool ownB = team_of_seat(seatB) == actingTeam;
+
+        if (!movedA && !movedB) {
+            if (last_ply_no_move()) {
+                // Mutual sit-off: neither team moved, so both on-turn clocks
+                // run until the lower one flags (exact tie across teams draws).
+                const int32_t cA = std::max(0, d.clockMs[seatA]);
+                const int32_t cB = std::max(0, d.clockMs[seatB]);
+                if (cA < cB) {
+                    d.clockMs[seatA] = 0;
+                    d.clockMs[seatB] = cB - cA;
+                    flag(seatA);
+                } else if (cB < cA) {
+                    d.clockMs[seatB] = 0;
+                    d.clockMs[seatA] = cA - cB;
+                    flag(seatB);
+                } else {
+                    d.clockMs[seatA] = 0;
+                    d.clockMs[seatB] = 0;
+                    if (team_of_seat(seatA) == team_of_seat(seatB)) {
+                        flag(seatA);
+                    } else {
+                        d.outcome = Outcome::DRAW;
+                    }
+                }
+                sync_lead();
+                return;
+            }
+            const int32_t waitA = ownA ? action_time_ms(seatA, rootAction) : d.paceMs[seatA];
+            const int32_t waitB = ownB ? action_time_ms(seatB, rootAction) : d.paceMs[seatB];
+            const int32_t dt = std::max<int32_t>(1, std::min(waitA, waitB));
+            if (d.flagLoss && (d.clockMs[seatA] <= dt || d.clockMs[seatB] <= dt)) {
+                const int32_t cA = d.clockMs[seatA];
+                const int32_t cB = d.clockMs[seatB];
+                if (cA < cB) {
+                    flag(seatA);
+                } else if (cB < cA) {
+                    flag(seatB);
+                } else if (team_of_seat(seatA) == team_of_seat(seatB)) {
+                    flag(seatA);
+                } else {
+                    d.outcome = Outcome::DRAW;
+                }
+                d.clockMs[seatA] = std::max(0, cA - dt);
+                d.clockMs[seatB] = std::max(0, cB - dt);
+                sync_lead();
+                return;
+            }
+            d.clockMs[seatA] = std::max(1, d.clockMs[seatA] - dt);
+            d.clockMs[seatB] = std::max(1, d.clockMs[seatB] - dt);
+            if (d.wide) {
+                age_landings(dt);
+            }
+            d.realJointFlags |= REAL_JOINT_NO_MOVE;
+            sync_lead();
+            return;
+        }
+
+        d.realJointFlags &= static_cast<uint8_t>(~REAL_JOINT_NO_MOVE);
+        int32_t dt = 0;
+        if (movedA && ownA) {
+            dt = std::max(dt, action_time_ms(seatA, rootAction));
+        }
+        if (movedB && ownB) {
+            dt = std::max(dt, action_time_ms(seatB, rootAction));
+        }
+        const int32_t runA = ownA ? (movedA ? action_time_ms(seatA, rootAction) : dt) : 0;
+        const int32_t runB = ownB ? (movedB ? action_time_ms(seatB, rootAction) : dt) : 0;
+        if (d.flagLoss
+            && ((runA > 0 && d.clockMs[seatA] <= runA)
+                || (runB > 0 && d.clockMs[seatB] <= runB))) {
+            flag(ownA ? seatA : seatB);
+            if (runA > 0) d.clockMs[seatA] = std::max(0, d.clockMs[seatA] - runA);
+            if (runB > 0) d.clockMs[seatB] = std::max(0, d.clockMs[seatB] - runB);
+            sync_lead();
+            return;
+        }
+        if (runA > 0) {
+            d.clockMs[seatA] = std::max(1, d.clockMs[seatA] - runA);
+        }
+        if (runB > 0) {
+            d.clockMs[seatB] = std::max(1, d.clockMs[seatB] - runB);
+        }
+        if (d.wide && dt > 0) {
+            age_landings(dt);
+        }
+        const bool moved[2] = {movedA && ownA, movedB && ownB};
+        const Stockfish::PieceType hand[2] = {handA, handB};
+        for (int board = 0; board < 2; ++board) {
+            if (!moved[board]) {
+                continue;
+            }
+            if (hand[board] != Stockfish::NO_PIECE_TYPE) {
+                d.lastCapture = static_cast<int8_t>(actingTeam);
+                const int partner = seat_of(1 - board, ~d.side[board]);
+                const int type = static_cast<int>(hand[board]);
+                if (d.wide && type > 0 && type < PENDING_TYPES) {
+                    add_landing(partner, type, 0);
+                }
+            }
+            if (d.wide) {
+                d.sinceLandMs[board] = 0;
+            }
+            d.side[board] = ~d.side[board];
+        }
+        sync_lead();
+    }
+
+    TimeState after_real_joint(Stockfish::Color actingTeam, bool movedA, bool movedB,
+                               Stockfish::PieceType handA = Stockfish::NO_PIECE_TYPE,
+                               Stockfish::PieceType handB = Stockfish::NO_PIECE_TYPE) const {
+        TimeState next = *this;
+        next.advance_real_joint(actingTeam, movedA, movedB, handA, handB);
         return next;
     }
 
@@ -859,7 +1039,9 @@ public:
      * wideInputs) on real seat clocks. Otherwise the clock, thinking-time
      * and recent-landing planes are 0.
      */
-    bool wide_timing() const { return durative_.active && durative_.wide && durative_.timing; }
+    bool wide_timing() const {
+        return (durative_.active || is_real_joint()) && durative_.wide && durative_.timing;
+    }
     /** ms since the last move landed on @p board (wide durative states). */
     int32_t board_elapsed_ms(int board) const { return durative_.sinceLandMs[board]; }
     /** How many pieces of @p type landed in @p seat's pocket in the last 5 s. */
@@ -892,6 +1074,11 @@ public:
     /** D3 (WaitNodeActingEval): evaluate forced-wait nodes from the acting team. */
     bool wait_node_acting_eval() const {
         return durative_.active && durative_.waitNodeActingEval;
+    }
+
+    /** v9 (CollapseWaitNodes): expand forced-wait nodes inline without NN inference. */
+    bool collapse_wait_nodes() const {
+        return durative_.active && durative_.collapseWaitNodes;
     }
 
     /**
@@ -976,6 +1163,9 @@ public:
         }
         if (durative_.active) {
             key ^= durative_.key();
+        } else if (is_real_joint()) {
+            key ^= durative_.key() ^ (0x5245414c4a4f494eULL
+                + static_cast<uint64_t>(durative_.realJointFlags) * 0x9e3779b97f4a7c15ULL);
         }
         return key;
     }
@@ -1009,6 +1199,8 @@ private:
     static constexpr int BOARD_B_IDX = 1;
     // Pocket piece types tracked for delayed transfer: PAWN (1) .. QUEEN (5).
     static constexpr int PENDING_TYPES = 6;
+    static constexpr uint8_t REAL_JOINT_ACTIVE = 1u;
+    static constexpr uint8_t REAL_JOINT_NO_MOVE = 2u;
 
     struct Durative {
         bool active = false;
@@ -1064,6 +1256,10 @@ private:
         // Diagnosis fix D3 (DurativeConfig::waitNodeActingEval): how the
         // search evaluates forced waits; not a time, so not in the key.
         bool waitNodeActingEval = false;
+        // Fits inside the existing 2-byte tail padding of Durative so
+        // sizeof(TimeState) stays byte-identical for saved state files.
+        bool collapseWaitNodes = false;
+        uint8_t realJointFlags = 0;
 
         bool operator==(const Durative&) const = default;
 

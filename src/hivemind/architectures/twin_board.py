@@ -346,7 +346,7 @@ class TwinBoardNet(Module):
                  block="bottleneck", attention_style="full",
                  planes_per_board=NUM_CLOCKED_CHANNELS_PER_BOARD, arrivals=False,
                  think_gain=False, think_gain_timing=False, wait_head=False, opp_reply_head=False,
-                 final_material_head=False):
+                 final_material_head=False, optimistic_policy_head=False):
         super().__init__()
         planes = self.planes_per_board = planes_per_board
         self.stem = _Stem(channels=channels, nb_input_channels=planes)
@@ -392,6 +392,9 @@ class TwinBoardNet(Module):
                                if opp_reply_head else None)
         # After the opponent-reply head, so a network without this head initialises as before.
         self.final_material_head = _FinalMaterialHead(channels) if final_material_head else None
+        # v9 KataGo optimistic policy head (built last: zero RNG / key impact when off).
+        self.optimistic_policy_head = (_PolicyHead(8, 8, channels, channels_policy_head, 0, "relu", True)
+                                       if optimistic_policy_head else None)
         # The exporter reads these.
         self.joint_policy_rank = 0
 
@@ -407,11 +410,14 @@ class TwinBoardNet(Module):
         outputs, extras = self._forward(x, ("opp_reply",))
         return outputs, extras["opp_reply"]
 
-    def forward_with_aux(self, x, opp_reply=False, final_material=False):
+    def forward_with_aux(self, x, opp_reply=False, final_material=False, optimistic_policy=False):
         """Training only: (the outputs, {name: output}) with the training-only
-        heads asked for: "opp_reply" ((opp_a, opp_b)) and "final_material"
-        ([batch, 40], board A's 20 then board B's)."""
-        wanted = tuple(name for name, on in (("opp_reply", opp_reply), ("final_material", final_material)) if on)
+        heads asked for: "opp_reply" ((opp_a, opp_b)), "final_material"
+        ([batch, 40], board A's 20 then board B's), and "optimistic_policy"
+        ((opt_a, opt_b))."""
+        wanted = tuple(name for name, on in (("opp_reply", opp_reply),
+                                             ("final_material", final_material),
+                                             ("optimistic_policy", optimistic_policy)) if on)
         for name in wanted:
             if getattr(self, name + "_head") is None:
                 raise ValueError(f"forward_with_aux: the network has no {name} head")
@@ -458,6 +464,9 @@ class TwinBoardNet(Module):
             aux["opp_reply"] = (reply[:batch_size], reply[batch_size:])
         if "final_material" in extras:
             aux["final_material"] = self.final_material_head(out, batch_size)
+        if "optimistic_policy" in extras:
+            opt = self.optimistic_policy_head(out)
+            aux["optimistic_policy"] = (opt[:batch_size], opt[batch_size:])
         return outputs, aux
 
 
@@ -486,7 +495,7 @@ def get_twin_board_model(size="twin-m", mid_attention=False, value_diff=False,
                          channels=None, blocks=None, attention_dim=None,
                          planes_per_board=NUM_CLOCKED_CHANNELS_PER_BOARD, arrivals=False,
                          think_gain=False, think_gain_timing=False, wait_head=False, opp_reply_head=False,
-                         final_material_head=False):
+                         final_material_head=False, optimistic_policy_head=False):
     """A named size, optionally overriding its shape (channels, blocks,
     attention_dim) and design options. Dense blocks use 3x3 kernels only."""
     base_channels, operating, base_blocks, base_attention = TWIN_BOARD_SIZES[size]
@@ -505,7 +514,8 @@ def get_twin_board_model(size="twin-m", mid_attention=False, value_diff=False,
                         planes_per_board=planes_per_board, arrivals=arrivals,
                         think_gain=think_gain, think_gain_timing=think_gain_timing,
                         wait_head=wait_head, **({"opp_reply_head": True} if opp_reply_head else {}),
-                        **({"final_material_head": True} if final_material_head else {}))
+                        **({"final_material_head": True} if final_material_head else {}),
+                        **({"optimistic_policy_head": True} if optimistic_policy_head else {}))
 
 
 STEM_WEIGHT = "stem.body.0.weight"
@@ -543,7 +553,7 @@ def widen_to_wide_planes(state_dict):
 
 def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_gain=None,
                                think_gain_timing=None, wait_head=None, opp_reply_head=None,
-                               final_material_head=None):
+                               final_material_head=None, optimistic_policy_head=None):
     """The network in a training checkpoint (a path or a loaded dict), widened
     to the clock planes when it predates them, with its size and variant. The
     returned variant records the widened input, so saving it keeps the shape.
@@ -609,10 +619,16 @@ def load_twin_board_checkpoint(checkpoint, map_location="cpu", wide=None, think_
     if not variant.get("final_material_head"):
         variant.pop("final_material_head", None)
         state = {key: value for key, value in state.items() if not key.startswith("final_material_head.")}
+    if optimistic_policy_head is not None:
+        variant["optimistic_policy_head"] = optimistic_policy_head
+    if not variant.get("optimistic_policy_head"):
+        variant.pop("optimistic_policy_head", None)
+        state = {key: value for key, value in state.items() if not key.startswith("optimistic_policy_head.")}
     model = get_twin_board_model(size, **variant)
     missing, unexpected = model.load_state_dict(state, strict=False)
-    # Only a freshly added arrivals, wait, think_gain, opponent-reply or final material head may be missing.
-    fresh = ("arrivals_head.", "think_gain_head.", "wait_head.", "opp_reply_head.", "final_material_head.")
+    # Only a freshly added arrivals, wait, think_gain, opponent-reply, final material or optimistic policy head may be missing.
+    fresh = ("arrivals_head.", "think_gain_head.", "wait_head.", "opp_reply_head.", "final_material_head.",
+             "optimistic_policy_head.")
     if unexpected or any(not key.startswith(fresh) for key in missing):
         raise RuntimeError(f"checkpoint does not fit {size} {variant}: missing {missing}, "
                            f"unexpected {unexpected}")

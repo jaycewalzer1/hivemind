@@ -133,6 +133,7 @@ HYBRID_KNOBS = ("hybrid_event_lands", *HYBRID_KNOB_RANGES)
 @dataclass(frozen=True)
 class Options:
     durative_tree: bool = False
+    real_joint_tree: bool = False
     sit_gate: bool = True
     sit_plane: str = "lead"
     sitoff_ms: int = 5000
@@ -150,6 +151,7 @@ class Options:
     plan_carry_permille: int = 300
     own_pace_below_root: bool = False
     wait_node_acting_eval: bool = False
+    collapse_wait_nodes: bool = False
     blockable_check_not_mate: bool = False
     fifty_move_draw: bool = True
     hybrid_mode: str = "off"
@@ -191,10 +193,14 @@ class Options:
         if self.joint_plans and not self.durative_tree:
             # Fix 2 acts inside each durative search; the engine refuses it otherwise.
             raise ValueError("joint_plans needs durative_tree")
-        for name in ("own_pace_below_root", "wait_node_acting_eval"):
+        for name in ("own_pace_below_root", "wait_node_acting_eval", "collapse_wait_nodes"):
             if getattr(self, name) and not self.durative_tree:
-                # Diagnosis fixes D1 and D3 change the durative tree only; the engine refuses them otherwise.
+                # Diagnosis fixes D1, D3 and v9 collapse_wait_nodes change the durative tree only.
                 raise ValueError(f"{name} needs durative_tree")
+        if self.real_joint_tree and self.durative_tree:
+            raise ValueError("real_joint_tree needs durative_tree false")
+        if self.real_joint_tree and self.hybrid_mode != "off":
+            raise ValueError("hybrid_mode needs real_joint_tree false")
         if self.team_tree_reuse and not (self.durative_tree and self.base_mix):
             # The engine refuses it too: it acts on durative seat-clock games only.
             raise ValueError("team_tree_reuse needs durative_tree and a base_mix")
@@ -243,9 +249,10 @@ class Options:
         for name in ("sit_plane", "sitoff_ms", "fifty_move_draw"):
             if d[name] == getattr(STOCK, name):
                 del d[name]
-        # The wait head likewise (docs/time_strength_runs.md section 11): only when on.
-        if not d["wait_head"]:
-            del d["wait_head"]
+        # The wait head and v9 switches likewise: only when on, so older markers/wave2.json read as before.
+        for opt_flag in ("wait_head", "real_joint_tree", "collapse_wait_nodes"):
+            if not d[opt_flag]:
+                del d[opt_flag]
         return d
 
 
@@ -263,12 +270,14 @@ WAVE2 = Options(durative_tree=True, sit_gate=False, flag_loss=True, instant_tran
 # is never mate (FICS, chess.com) and there is no fifty-move draw.
 REAL_RULES = {"durative_tree": True, "sit_gate": False, "sit_plane": "always", "sitoff_ms": 0,
               "flag_loss": True, "blockable_check_not_mate": True, "fifty_move_draw": False}
+REAL_JOINT_RULES = {"durative_tree": False, "real_joint_tree": True, "sit_gate": False, "sit_plane": "always",
+                    "sitoff_ms": 0, "flag_loss": True, "blockable_check_not_mate": True, "fifty_move_draw": False}
 
 # The engine flags rl-loop overrides, by Options field.
-BOOLEAN_FIELDS = ("durative_tree", "sit_gate", "flag_loss", "instant_transfer", "mate_race_by_landing",
-                  "seat_move_times", "team_tree_reuse", "joint_plans", "plan_carry",
-                  "own_pace_below_root", "wait_node_acting_eval", "blockable_check_not_mate",
-                  "fifty_move_draw")
+BOOLEAN_FIELDS = ("durative_tree", "real_joint_tree", "sit_gate", "flag_loss", "instant_transfer",
+                  "mate_race_by_landing", "seat_move_times", "team_tree_reuse", "joint_plans", "plan_carry",
+                  "own_pace_below_root", "wait_node_acting_eval", "collapse_wait_nodes",
+                  "blockable_check_not_mate", "fifty_move_draw")
 # Wave 2c: what --continuity switches on (an explicit switch still overrides it): the three
 # fixes and the diagnosis fixes D1 and D5 (D3 showed no gain and stays out).
 CONTINUITY_FIELDS = ("team_tree_reuse", "joint_plans", "plan_carry", "own_pace_below_root",
@@ -282,6 +291,8 @@ def from_args(args):
     changes = {}
     if getattr(args, "real_rules", False):
         changes.update(REAL_RULES)
+    if getattr(args, "real_joint_rules", False):
+        changes.update(REAL_JOINT_RULES)
     if getattr(args, "continuity", False):
         changes.update({name: True for name in CONTINUITY_FIELDS})
     for name in BOOLEAN_FIELDS:
@@ -318,6 +329,13 @@ def from_args(args):
         if back:
             raise ValueError(f"--real-rules: {', '.join(back)} puts back a rule real bughouse lacks "
                              "(talisman docs/real_rules.md)")
+    if getattr(args, "real_joint_rules", False):
+        back = [f"--{name.replace('_', '-')} {changes[name]}".replace("True", "true").replace("False", "false")
+                for name, value in REAL_JOINT_RULES.items() if changes[name] != value]
+        if changes.get("hybrid_mode", "off") != "off":
+            back.append(f"--hybrid-mode {changes['hybrid_mode']}")
+        if back:
+            raise ValueError(f"--real-joint-rules: {', '.join(back)} conflicts with real-rules joint tree")
     return replace(base, **changes)
 
 
@@ -341,6 +359,10 @@ def add_arguments(parser):
                        help="No rule real bughouse lacks: --durative-tree true --sit-gate false "
                             "--sit-plane always --sitoff-ms 0 --flag-loss true --blockable-check-not-mate true "
                             "--fifty-move-draw false (an explicit switch that undoes one of them is refused; needs a base mix)")
+    group.add_argument("--real-joint-rules", action="store_true",
+                       help="v9 real bughouse rules on the joint tree: --durative-tree false --real-joint-tree true "
+                            "--sit-gate false --sit-plane always --sitoff-ms 0 --flag-loss true "
+                            "--blockable-check-not-mate true --fifty-move-draw false")
     group.add_argument("--base-mix", default=None, help="MS:WEIGHT,... or off")
     group.add_argument("--team-tree-reuse-tolerance-ms", type=int, default=None,
                        help="Wave 2c: largest clock difference --team-tree-reuse adopts (default 250)")
@@ -388,7 +410,7 @@ def missing_engine_options(options, engine_help):
     return [arg for arg in options.engine_args()[::2] if arg not in engine_help]
 
 
-def init_lineage(name, models, artifacts, fetch=None, wide=False, widen=None):
+def init_lineage(name, models, artifacts, fetch=None, wide=False, widen=None, v9=False):
     """Start a wave 2 lineage from twin-s-clock iteration 13: the generator
     (MODELS/NAME.onnx), the fixed baseline every iteration is matched against
     (MODELS/NAME-it0.onnx, rl-loop's convention) and the generator's training
@@ -398,7 +420,8 @@ def init_lineage(name, models, artifacts, fetch=None, wide=False, widen=None):
 
     wide=True (wave 2b): the generator and its checkpoint are it13 widened
     (hivemind.wide, made first if missing); the fixed baseline stays it13
-    itself, so the gate is against the same network as the narrow lineage's."""
+    itself, so the gate is against the same network as the narrow lineage's.
+    v9=True: embeds it13 into twin-m-v9 (hivemind.v9_arch) with step-0 parity."""
     import shutil
 
     if fetch is None:
@@ -410,7 +433,14 @@ def init_lineage(name, models, artifacts, fetch=None, wide=False, widen=None):
     paths = {"generator": models / f"{name}.onnx", "fixed": models / f"{name}-it0.onnx",
              "checkpoint": artifacts / name / "best.pt"}
     generator, start = onnx, checkpoint
-    if wide:
+    if v9:
+        from hivemind import v9_arch
+
+        generator = models / f"{v9_arch.V9_NAME}.onnx"
+        start = artifacts / v9_arch.V9_NAME / f"{v9_arch.V9_NAME}.pt"
+        if not generator.is_file() or not start.is_file():
+            v9_arch.init_v9(checkpoint, start.parent, models)
+    elif wide:
         from hivemind import wide as wide_net
 
         generator = models / f"{wide_net.WIDE_NAME}.onnx"
@@ -439,6 +469,8 @@ def main():
     init.add_argument("--artifacts", type=Path, default=PROJECT_ROOT / "artifacts" / "distill")
     init.add_argument("--wide", action="store_true",
                       help="Wave 2b: start from it13 widened (twin-s-clock-wide), fixed baseline it13")
+    init.add_argument("--v9", action="store_true",
+                      help="v9: start from it13 embedded into twin-m-v9, fixed baseline it13")
     sub.add_parser("options", help="Print the wave 2 preset's engine options")
     widen = sub.add_parser("widen", help="Wave 2b: widen it13 to twin-s-clock-wide (.pt, .onnx, "
                                          "-fp32.onnx), check parity, record SHA-256s")
@@ -446,9 +478,28 @@ def main():
     widen.add_argument("--artifacts", type=Path, default=PROJECT_ROOT / "artifacts" / "distill")
     widen.add_argument("--positions", type=int, default=300)
     widen.add_argument("--seed", type=int, default=0)
+    v9 = sub.add_parser("init-v9", help="v9: embed it13 into twin-m-v9 (.pt, .onnx, -fp32.onnx) with step-0 parity")
+    v9.add_argument("--name", default="twin-m-v9")
+    v9.add_argument("--models", type=Path, default=MODEL_DIRECTORY)
+    v9.add_argument("--artifacts", type=Path, default=PROJECT_ROOT / "artifacts" / "distill")
+    v9.add_argument("--positions", type=int, default=128)
+    v9.add_argument("--seed", type=int, default=0)
+    v9.add_argument("--no-optimistic-head", action="store_true")
     args = parser.parse_args()
     if args.command == "options":
         print(" ".join(WAVE2.engine_args()))
+        return
+    if args.command == "init-v9":
+        import json
+
+        from hivemind import v9_arch
+        from hivemind.cli.fetch_network import fetch_network
+
+        checkpoint = fetch_network("clock-it13-checkpoint", args.artifacts.resolve() / "twin-s-clock-it13")
+        record = v9_arch.init_v9(checkpoint, args.artifacts.resolve() / args.name, args.models.resolve(),
+                                 name=args.name, positions=args.positions, seed=args.seed,
+                                 optimistic_policy_head=not args.no_optimistic_head)
+        print(json.dumps(record, indent=1))
         return
     if args.command == "widen":
         import json
@@ -468,7 +519,7 @@ def main():
         print(json.dumps(record, indent=1))
         return
     for role, value in init_lineage(args.name, args.models.resolve(), args.artifacts.resolve(),
-                                    wide=args.wide).items():
+                                    wide=args.wide, v9=args.v9).items():
         print(f"{role} {value}")
 
 

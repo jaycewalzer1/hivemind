@@ -31,7 +31,8 @@ DROP_MARGIN = 0.02
 MIN_PAIRS = 150
 Z_ONE_SIDED = 1.645
 # The promotion rules (decide); sum is spec v7's and the default.
-RULES = ("sum", "equal_first", "sprt", "time_first")
+RULES = ("sum", "equal_first", "sprt", "time_first", "dual")
+DUAL_ARM_FLOOR = 0.01
 EQUAL_ARM, FREE_ARM = "equal", "free"
 DEFAULT_MIN_GAIN = 0.0
 DEFAULT_PROMOTE_Z = 0.0
@@ -296,6 +297,55 @@ def _time_first(result, min_pairs, min_gain, promote_z):
     return detail, why, head
 
 
+def _dual(result, min_pairs, min_gain, promote_z):
+    """v9 dual rule: trains and gates both forced equal pace (`equal`) and real
+    bughouse (`free`). Both arms must be complete and neither may drop or dip
+    below -DUAL_ARM_FLOOR (-0.01, ~3.5 Elo, blocking time-only cheese when
+    equal-pace move strength regresses), and the joint mean gain
+    0.5 * (d_equal + d_free) - promote_z * SE_mean must reach min_gain."""
+    equal, free = result[EQUAL_ARM], result[FREE_ARM]
+    eq_d, fr_d = equal["d"], free["d"]
+    eq_se, fr_se = equal["se"], free["se"]
+    mean_d = None if eq_d is None or fr_d is None else 0.5 * (eq_d + fr_d)
+    mean_se = (None if eq_se is None or fr_se is None
+               else 0.5 * math.hypot(eq_se, fr_se))
+    d_low = (None if mean_d is None
+             else (mean_d if not promote_z
+                   else (None if mean_se is None else mean_d - promote_z * mean_se)))
+    detail = {
+        "name": "dual",
+        "min_gain": min_gain,
+        "promote_z": promote_z,
+        "arm_floor": -DUAL_ARM_FLOOR,
+        "mean_d": None if mean_d is None else round(mean_d, 6),
+        "mean_se": None if mean_se is None else round(mean_se, 6),
+        "joint_d_low": None if d_low is None else round(d_low, 6),
+        "joint_gain": d_low is not None and d_low >= min_gain,
+        "equal_d": None if eq_d is None else round(eq_d, 6),
+        "free_d": None if fr_d is None else round(fr_d, 6),
+        "equal_drop": bool(equal["drop"]),
+        "free_drop": bool(free["drop"]),
+    }
+    why = _no_pairs(EQUAL_ARM, equal) or _no_pairs(FREE_ARM, free)
+    if why is None and not equal["complete"]:
+        why = f"incomplete: equal {equal['pairs']} of {min_pairs} pairs"
+    if why is None and not free["complete"]:
+        why = f"incomplete: free {free['pairs']} of {min_pairs} pairs"
+    if why is None and equal["drop"]:
+        why = "drop in equal"
+    if why is None and free["drop"]:
+        why = "drop in free"
+    if why is None and eq_d is not None and eq_d < -DUAL_ARM_FLOOR:
+        why = f"equal below floor ({_fmt(eq_d)} < {-DUAL_ARM_FLOOR:+.3f})"
+    if why is None and fr_d is not None and fr_d < -DUAL_ARM_FLOOR:
+        why = f"free below floor ({_fmt(fr_d)} < {-DUAL_ARM_FLOOR:+.3f})"
+    if why is None and not detail["joint_gain"]:
+        why = f"no dual gain (mean d - {promote_z:g} SE {_fmt(d_low)} below {min_gain:g})"
+    head = (f"dual mean d - {promote_z:g} SE {_fmt(d_low)} (>= {min_gain:g}); "
+            f"equal {_fmt(eq_d)} (floor {-DUAL_ARM_FLOOR:+.3f}), free {_fmt(fr_d)}")
+    return detail, why, head
+
+
 def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS, rule="sum",
            min_gain=DEFAULT_MIN_GAIN, promote_z=DEFAULT_PROMOTE_Z, elo0=SPRT_ELO0, elo1=SPRT_ELO1,
            alpha=SPRT_ALPHA, beta=SPRT_BETA):
@@ -343,7 +393,7 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
         return {**out, "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs}
     if EQUAL_ARM not in arms:
         raise ValueError(f"gate rule {rule} decides on the {EQUAL_ARM} arm: it must be one of the arms")
-    if rule == "time_first" and FREE_ARM not in arms:
+    if rule in ("time_first", "dual") and FREE_ARM not in arms:
         raise ValueError(f"gate rule {rule} decides on the {FREE_ARM} arm: it must be one of the arms")
     for arm in arms:
         result[arm].update(sides(cand_dir, inc_dir, arm))
@@ -351,9 +401,11 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
     each = ", ".join(f"{arm} d {_fmt(r['d'])} SE {_fmt(r['se'], '.3f')} over {r['pairs']} pairs"
                      + (f" (no pairs: {' and '.join(r['missing'])})" if r["missing"] else "")
                      for arm, r in result.items())
-    blocked, note = (None, None) if rule == "time_first" else _free_blocks(result, min_pairs)
+    blocked, note = (None, None) if rule in ("time_first", "dual") else _free_blocks(result, min_pairs)
     if rule == "time_first":
         detail, why, head = _time_first(result, min_pairs, min_gain, promote_z)
+    elif rule == "dual":
+        detail, why, head = _dual(result, min_pairs, min_gain, promote_z)
     elif rule == "equal_first":
         d, se = equal["d"], equal["se"]
         d_low = None if d is None else (d if not promote_z else (None if se is None else d - promote_z * se))
@@ -386,7 +438,7 @@ def decide(cand_dir, inc_dir, margin=DROP_MARGIN, min_pairs=MIN_PAIRS, arms=ARMS
     if why is None and blocked:
         why = blocked
     promoted = why is None
-    if rule != "time_first":
+    if rule not in ("time_first", "dual"):
         detail["free"] = blocked or note or ("compared" if FREE_ARM in result else "not played")
     reason = f"{why or 'promoted'} [{rule}]: {head}; {each}" + (f"; {note}" if note and promoted else "")
     return {**out, "promoted": promoted, "reason": reason, "margin": margin, "min_pairs": min_pairs, "rule": detail}

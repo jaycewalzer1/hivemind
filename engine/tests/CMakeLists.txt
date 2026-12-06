@@ -44,6 +44,7 @@ add_executable(
   test_strength_extras.cc
   test_wait_head.cc
   test_uci_record.cc
+  test_v9_features.cc
 )
 # Spec v7 WP4's engine test, once it exists.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test_think_policy.cc)

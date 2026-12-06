@@ -139,15 +139,29 @@ def selection_value(salt, run_seed, iteration, segment, record_index):
     return int.from_bytes(hashlib.sha256(key).digest()[:8], "big") / 2.0 ** 64
 
 
+REANALYSE_SELFPLAY_FLAGS = frozenset({
+    "--forced-playouts-k", "--forced-playouts-edges", "--policy-target-pruning",
+    "--cpuct-init", "--cpuct-base", "--fpu-reduction", "--dynamic-fpu",
+    "--policy-temperature", "--variance-scaled-cpuct", "--variance-cpuct-scale",
+    "--enhanced-checks", "--enhanced-checks-first-visit", "--root-epsilon-greedy",
+})
+
+
 def wave2_engine_args(marker):
-    """The wave 2 engine options a segment was played with, from its rl-loop marker (stock when absent)."""
+    """The wave 2 engine options (and reanalyse-compatible selfplay search options)
+    a segment was played with, from its rl-loop marker (stock when absent)."""
     from hivemind import wave2
     saved = marker.get("wave2")
-    if not saved:
-        return []
-    saved = dict(saved)
-    saved["base_mix"] = wave2.parse_base_mix(saved["base_mix"]) if saved.get("base_mix") else ()
-    return wave2.Options(**saved).engine_args()
+    out = []
+    if saved:
+        saved = dict(saved)
+        saved["base_mix"] = wave2.parse_base_mix(saved["base_mix"]) if saved.get("base_mix") else ()
+        out.extend(wave2.Options(**saved).engine_args())
+    extra = marker.get("selfplay_engine_args") or []
+    for flag, value in zip(extra[::2], extra[1::2]):
+        if flag in REANALYSE_SELFPLAY_FLAGS:
+            out.extend([str(flag), str(value)])
+    return out
 
 
 def engine_help(engine):

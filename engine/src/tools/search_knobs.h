@@ -70,6 +70,7 @@ struct SearchKnobs {
     std::optional<int> rootGumbelReplenishment;
     std::optional<float> rootGumbelValueScale;
     std::optional<int> rootGumbelMaxRoundVisits;
+    std::optional<int> smartPruningPermille;
 
     /** Writes the set fields into @p search; leaves every other field alone. */
     void apply(SearchParams::RuntimeConfig& search) const {
@@ -101,6 +102,7 @@ struct SearchKnobs {
         if (rootGumbelReplenishment) search.rootGumbelReplenishment = *rootGumbelReplenishment;
         if (rootGumbelValueScale) search.rootGumbelValueScale = *rootGumbelValueScale;
         if (rootGumbelMaxRoundVisits) search.rootGumbelMaxRoundVisits = *rootGumbelMaxRoundVisits;
+        if (smartPruningPermille) search.smartPruningPermille = *smartPruningPermille;
     }
 
     /** The set fields as "name=value ..." (empty when none is set). */
@@ -146,6 +148,7 @@ struct SearchKnobs {
         put("root-gumbel-replenishment", rootGumbelReplenishment);
         put("root-gumbel-value-scale", rootGumbelValueScale);
         put("root-gumbel-max-round-visits", rootGumbelMaxRoundVisits);
+        put("smart-pruning-permille", smartPruningPermille);
         return out.str();
     }
 
@@ -248,6 +251,8 @@ inline bool parse_search_knob(const std::string& name, const std::string& value,
         knobs.rootGumbelValueScale = parse_float(name, value, 0.0f, 10.0f);
     else if (tournament && name == "root-gumbel-max-round-visits")
         knobs.rootGumbelMaxRoundVisits = parse_int(name, value, 1, 100000);
+    else if (tournament && name == "smart-pruning-permille")
+        knobs.smartPruningPermille = parse_int(name, value, 0, 5000);
     else return false;
     return true;
 }

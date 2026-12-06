@@ -160,8 +160,8 @@ void printUsage(const char* progName) {
     cout << "    --level-start-fraction <x> --start-lead-min-ms <ms> --start-lead-max-ms <ms>" << endl;
     cout << "    --move-time-min-ms <ms> --move-time-max-ms <ms> (log-uniform; defaults 0.5, 100-10000, 100-3000)" << endl;
     cout << "    Wave 2 (docs/wave2_training.md; each implies --time-model clock):" << endl;
-    cout << "    --durative-tree <bool> --sit-gate <bool> --sit-plane lead|always --flag-loss <bool> --instant-transfer <bool>" << endl;
-    cout << "    --mate-race-by-landing <bool> --pass-cap-k <1..64> (UCI options of every search)" << endl;
+    cout << "    --durative-tree <bool> --real-joint-tree <bool> --sit-gate <bool> --sit-plane lead|always" << endl;
+    cout << "    --flag-loss <bool> --instant-transfer <bool> --mate-race-by-landing <bool> --pass-cap-k <1..64>" << endl;
     cout << "    --base-mix <ms:w,...> (games on four seat clocks, base drawn per game; the lead" << endl;
     cout << "      options then give time odds) --seat-move-times <bool> (a move time per seat)" << endl;
     cout << "    --min-move-ms <ms> --lag-max-ms <ms> --pace-jitter <x> --sitoff-ms <ms>" << endl;
@@ -183,6 +183,8 @@ void printUsage(const char* progName) {
     cout << "      the root budget; needs --durative-tree true)" << endl;
     cout << "    --wait-node-acting-eval <bool> (forced waits evaluated from the team that acts next, value" << endl;
     cout << "      negated; needs --durative-tree true)" << endl;
+    cout << "    --collapse-wait-nodes <bool> (forced waits expanded inline without NN inference; needs" << endl;
+    cout << "      --durative-tree true)" << endl;
     cout << "    --blockable-check-not-mate <bool> (a check a drop could block is never mate, as in the" << endl;
     cout << "      arena; any tree, also the game's own end check)" << endl;
     cout << "    --fifty-move-draw <bool> (false: no fifty-move draw, in the game or any tree; real rules)" << endl;
@@ -204,6 +206,8 @@ void printUsage(const char* progName) {
     cout << "      only the learner team's decisions are written)" << endl;
     cout << "    --learner-team random|white|black (default random per game) --opponent-k <k> (fix the" << endl;
     cout << "      opponent team's pace in pace mode; 0 = drawn like the learner's)" << endl;
+    cout << "    --opponent-stock-v3 <bool> (league opponent plays exact stock v3 rules/clock and may be" << endl;
+    cout << "      narrow alongside a wide learner; default false)" << endl;
     cout << "    --think-policy <bool> (scale each search's budget, and in pace mode its cost, by the" << endl;
     cout << "      network's think_gain head; default false)" << endl;
     cout << "    --wait-head <bool> (add the network's \"wait\" output to each board's pass logit at" << endl;
@@ -253,6 +257,7 @@ void printUsage(const char* progName) {
     cout << "    --{contender,baseline}-forced-playouts-k <k> --{contender,baseline}-forced-playouts-edges pass-drop|all" << endl;
     cout << "    --{contender,baseline}-{mate-probe,frozen-race,conditional-mate-probe,certify-selected-move," << endl;
     cout << "      gumbel-root-search} <bool> --{contender,baseline}-internal-mate-probe off|telemetry|bias|certify|certifyonly" << endl;
+    cout << "    --{contender,baseline}-smart-pruning-permille <0..5000>" << endl;
     cout << "    --{contender,baseline}-root-gumbel-{pool-size,initial-candidates,replenishment,max-round-visits} <n>" << endl;
     cout << "    --{contender,baseline}-root-gumbel-value-scale <x> (all: UCI's search options, unset = as before)" << endl;
     cout << "    --contender-threads <n> --baseline-threads <n> --positions <tsv>" << endl;
@@ -461,6 +466,7 @@ int main(int argc, char* argv[]) {
                 else if (option == "--pace-max-nodes") config.pace.maxNodes = stoull(value);
                 else if (option == "--opponent-model") opponentPath = value;
                 else if (option == "--opponent-k") config.opponentK = stoi(value);
+                else if (option == "--opponent-stock-v3") config.opponentStockV3 = parse_bool_argument(value);
                 else if (option == "--think-policy") config.thinkPolicy = parse_bool_argument(value);
                 else if (option == "--wait-head") config.waitHead = parse_bool_argument(value);
                 else if (option == "--record-prior") config.recordPrior = parse_bool_argument(value);

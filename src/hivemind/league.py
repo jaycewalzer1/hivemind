@@ -72,6 +72,9 @@ def add_arguments(parser):
                        help="The pace at which a search gets --nodes at a full clock (default 110)")
     group.add_argument("--pace-nodes", type=_pair(int), default=DEFAULT_NODES, metavar="MIN:MAX",
                        help="Clamp of a paced search's budget (default 200:3200)")
+    group.add_argument("--pace-equal-share", type=float, default=0.0, metavar="SHARE",
+                       help="v9 dual-regime share of segments locked to forced equal pace k=round(--pace-ref-k) "
+                            "with no think-policy scaling (default 0.0)")
     group.add_argument("--league", action="store_true",
                        help="League segments against past generators and the fixed baseline (needs --pace)")
     group.add_argument("--league-shares", type=_floats, default=DEFAULT_SHARES, metavar="SELF,PAST,FIXED",
@@ -83,6 +86,9 @@ def add_arguments(parser):
                        help="Paces of the fixed opponent, cycled (default 80,110,160,250,400)")
     group.add_argument("--league-fixed-model", type=Path, default=None,
                        help="The fixed opponent (default: the lineage's fixed baseline, <lineage>-it0.onnx)")
+    group.add_argument("--league-fixed-stock-v3", action="store_true",
+                       help="v9: fixed opponent plays narrow stock it13 under exact stock v3 clock & rules "
+                            "(--opponent-stock-v3 true) against a wide learner")
     group.add_argument("--league-pfsp", choices=("on", "off"), default="on",
                        help="Weight opponents by the learner's last results against them (PFSP hard; default on)")
 
@@ -107,6 +113,9 @@ def validate(args, parser):
     low, high = _get(args, "pace_nodes", DEFAULT_NODES)
     if not 1 <= low <= high:
         parser.error("--pace-nodes needs 1 <= MIN <= MAX")
+    equal_share = _get(args, "pace_equal_share", 0.0)
+    if not 0.0 <= equal_share <= 1.0:
+        parser.error("--pace-equal-share must be in 0..1")
     shares = _get(args, "league_shares", DEFAULT_SHARES)
     if len(shares) != 3 or any(share < 0 for share in shares) or shares[0] <= 0:
         parser.error("--league-shares needs three shares SELF,PAST,FIXED >= 0 with SELF > 0")
@@ -120,10 +129,12 @@ def validate(args, parser):
         parser.error(f"--league-fixed-model {fixed_model} is not a file")
     pace_changed = (tuple(_get(args, "pace_k_range", DEFAULT_K_RANGE)) != DEFAULT_K_RANGE
                     or _get(args, "pace_ref_k", DEFAULT_REF_K) != DEFAULT_REF_K
-                    or tuple(_get(args, "pace_nodes", DEFAULT_NODES)) != DEFAULT_NODES)
+                    or tuple(_get(args, "pace_nodes", DEFAULT_NODES)) != DEFAULT_NODES
+                    or equal_share != 0.0)
     league_changed = (tuple(shares) != DEFAULT_SHARES
                       or _get(args, "league_past", DEFAULT_PAST) != DEFAULT_PAST
                       or tuple(fixed_k) != DEFAULT_FIXED_K or fixed_model is not None
+                      or bool(_get(args, "league_fixed_stock_v3", False))
                       or _get(args, "league_pfsp", "on") != "on")
     # A knob without its switch would do nothing: refuse it rather than run a setting the
     # caller believes is on.
@@ -135,6 +146,17 @@ def validate(args, parser):
     if _get(args, "league", False) and not _get(args, "pace", False):
         # The fixed opponents are defined by their pace (--opponent-k is a pace-mode option).
         parser.error("--league needs --pace")
+
+
+def equal_pace_args(args):
+    """Engine options for a forced equal-pace segment: both sides locked to k = round(--pace-ref-k)."""
+    if not _get(args, "pace", False):
+        return []
+    ref_k = max(1, round(_get(args, "pace_ref_k", DEFAULT_REF_K)))
+    n_low, n_high = _get(args, "pace_nodes", DEFAULT_NODES)
+    return ["--pace-k-min", str(ref_k), "--pace-k-max", str(ref_k),
+            "--pace-ref-k", f"{_get(args, 'pace_ref_k', DEFAULT_REF_K):g}",
+            "--pace-min-nodes", str(n_low), "--pace-max-nodes", str(n_high)]
 
 
 def pace_args(args):
@@ -260,11 +282,15 @@ def plan(args, runs, n, generator, fixed, segment_games):
     games = args.games
     segments = -(-games // segment_games)
     pace = pace_args(args)
+    equal_pace = equal_pace_args(args)
+    equal_share = float(_get(args, "pace_equal_share", 0.0) or 0.0) if pace else 0.0
+    ref_k = max(1, round(_get(args, "pace_ref_k", DEFAULT_REF_K)))
+    fixed_stock_v3 = bool(_get(args, "league_fixed_stock_v3", False))
     league = bool(_get(args, "league", False))
     pfsp = _get(args, "league_pfsp", "on") == "on"
     fixed_model = Path(_get(args, "league_fixed_model", None) or fixed)
     opponents = {}
-    items = [{"theta": "self"}] * segments
+    items = [{"theta": "self"} for _ in range(segments)]
     counts = (segments, 0, 0)
     if league:
         past = past_generators(runs, n, generator, _get(args, "league_past", DEFAULT_PAST))
@@ -286,32 +312,58 @@ def plan(args, runs, n, generator, fixed, segment_games):
             for entry, count in zip(entries[kind], shares):
                 entry["segments"] = count
                 opponents[entry["theta"]] = {key: value for key, value in entry.items() if key != "theta"}
-            dealt[kind] = spread([[entry] * count for entry, count in zip(entries[kind], shares) if count])
-        items = spread([g for g in ([{"theta": "self"}] * counts[0], dealt["past"], dealt["fixed"]) if g])
+            dealt[kind] = [dict(e) for e in spread([[entry] * count for entry, count in zip(entries[kind], shares)
+                                                    if count])]
+        self_items = [{"theta": "self"} for _ in range(counts[0])]
+        items = spread([g for g in (self_items, dealt["past"], dealt["fixed"]) if g])
+    if equal_share > 0.0:
+        non_fixed = [idx for idx, it in enumerate(items) if it.get("kind") != "fixed"]
+        n_eq = round(len(non_fixed) * equal_share)
+        flags = spread([g for g in ([True] * n_eq, [False] * (len(non_fixed) - n_eq)) if g])
+        for idx, is_eq in zip(non_fixed, flags):
+            if is_eq:
+                items[idx] = {**items[idx], "equal_pace": True}
+        for idx, it in enumerate(items):
+            if it.get("kind") == "fixed" and it.get("k") == ref_k:
+                items[idx] = {**it, "equal_pace": True}
     table = {}
+    equal_count = 0
     for k, item in enumerate(items):
         name = f"seg{k:02d}"
         spec = {"theta": item["theta"], "seed": 1000 * n + k,
                 "games": min(segment_games, games - k * segment_games)}
+        is_eq = bool(item.get("equal_pace", False))
+        equal_count += int(is_eq)
+        seg_pace = equal_pace if is_eq else pace
         if item["theta"] == "self":
-            spec.update(engine_args=list(pace), opponent_model=None, league={"kind": "self"})
+            league_meta = {"kind": "self", **({"equal_pace": True} if is_eq else {})}
+            spec.update(engine_args=list(seg_pace), opponent_model=None, league=league_meta)
         else:
-            engine_args = [*pace, "--opponent-model", OPPONENT_PLACEHOLDER]
+            engine_args = [*seg_pace, "--opponent-model", OPPONENT_PLACEHOLDER]
             if item["kind"] == "fixed":
                 engine_args += ["--opponent-k", str(item["k"])]
-            spec.update(engine_args=engine_args, opponent_model=item["model"],
-                        league={key: item[key] for key in ("kind", "iteration", "k", "sha256", "weight")
-                                if key in item})
+                if fixed_stock_v3:
+                    engine_args += ["--opponent-stock-v3", "true"]
+            league_meta = {key: item[key] for key in ("kind", "iteration", "k", "sha256", "weight")
+                           if key in item}
+            if is_eq:
+                league_meta["equal_pace"] = True
+            if item["kind"] == "fixed" and fixed_stock_v3:
+                league_meta["stock_v3"] = True
+            spec.update(engine_args=engine_args, opponent_model=item["model"], league=league_meta)
         table[name] = spec
     summary = f"it{n}: {segments} segments"
     if league:
-        summary += (f", self {counts[0]}, past {counts[1]}, fixed {counts[2]}; "
+        summary += (f", self {counts[0]}, past {counts[1]}, fixed {counts[2]}"
+                    + (" (stock-v3)" if fixed_stock_v3 else "") + "; "
                     + (", ".join(f"{theta} x{o['segments']} (w {o['weight']:g})"
                                  for theta, o in opponents.items() if o["segments"]) or "no opponents")
                     + f"; PFSP {'on' if pfsp else 'off'}")
     if pace:
         k_low, k_high = _get(args, "pace_k_range", DEFAULT_K_RANGE)
         summary += f"; pace k {k_low}:{k_high}"
+        if equal_share > 0.0:
+            summary += f" (equal k={ref_k}: {equal_count}/{segments})"
     return {"segments": table, "summary": summary, "opponents": opponents}
 
 

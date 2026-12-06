@@ -52,7 +52,7 @@ TOURNAMENT_OPTIONS = ("cpuct-init", "fpu-reduction", "policy-temperature", "cpuc
                       "mate-probe", "frozen-race", "conditional-mate-probe", "certify-selected-move",
                       "internal-mate-probe", "gumbel-root-search", "root-gumbel-pool-size",
                       "root-gumbel-initial-candidates", "root-gumbel-replenishment", "root-gumbel-value-scale",
-                      "root-gumbel-max-round-visits")
+                      "root-gumbel-max-round-visits", "smart-pruning-permille")
 MATCH_ALLOWED = tuple(f"--{side}-{name}" for side in ("contender", "baseline") for name in TOURNAMENT_OPTIONS)
 
 
@@ -93,6 +93,15 @@ def add_arguments(parser):
                             "exported network is unchanged")
     group.add_argument("--final-material-weight", type=float, default=None,
                        help="distill-train --final-material-weight (needs --final-material-head)")
+    group.add_argument("--optimistic-policy-head", action="store_true",
+                       help="distill-train --optimistic-policy-head (v9 KataGo optimistic policy)")
+    group.add_argument("--optimistic-policy-weight", type=float, default=None,
+                       help="distill-train --optimistic-policy-weight (needs --optimistic-policy-head)")
+    group.add_argument("--optimistic-blend", type=float, default=0.0,
+                       help="distill-train --optimistic-blend (0 = off; >0 blends optimistic policy into pi_a/pi_b at export)")
+    group.add_argument("--think-forward-extras", action="store_true",
+                       help="Allow --selfplay-engine-args and --record-prior with --think-labels, forwarding "
+                            "reanalyse-compatible selfplay search flags to hivemind.think labels")
     group.add_argument("--human-data", nargs="+", type=Path, default=[],
                        help="distill-train --human-data (rank 10): BPGN chunk files or directories mixed into "
                             "every batch; needs --human-weight > 0")
@@ -137,12 +146,24 @@ def validate(args, parser):
         parser.error("--final-material-weight needs --final-material-head and must be >= 0")
     if material and getattr(args, "train_heads", "all") == "time":
         parser.error("--final-material-head trains the trunk: not with --train-heads time")
+    opt_head = getattr(args, "optimistic_policy_head", False)
+    opt_weight = getattr(args, "optimistic_policy_weight", None)
+    opt_blend = getattr(args, "optimistic_blend", 0.0)
+    if opt_weight is not None and (not opt_head or opt_weight < 0):
+        parser.error("--optimistic-policy-weight needs --optimistic-policy-head and must be >= 0")
+    if not 0.0 <= opt_blend <= 1.0:
+        parser.error("--optimistic-blend must be in [0, 1]")
+    if opt_blend > 0 and not opt_head:
+        parser.error("--optimistic-blend > 0 needs --optimistic-policy-head")
+    if opt_head and getattr(args, "train_heads", "all") == "time":
+        parser.error("--optimistic-policy-head trains the trunk: not with --train-heads time")
+    forward_think = getattr(args, "think_forward_extras", False)
     raw = getattr(args, "selfplay_engine_args", "") or ""
     if raw:
         _check_words(parser, "--selfplay-engine-args", raw, SELFPLAY_ALLOWED)
         if getattr(args, "search_balance", False):
             parser.error("--selfplay-engine-args: not with --search-balance (its plan sets the playout cap)")
-        if getattr(args, "think_labels", False):
+        if getattr(args, "think_labels", False) and not forward_think:
             parser.error("--selfplay-engine-args: not with --think-labels (the labels' reanalyse would replay the "
                          "games without them)")
     match = getattr(args, "match_engine_args", "") or ""
@@ -151,7 +172,7 @@ def validate(args, parser):
     if getattr(args, "record_prior", False):
         if getattr(args, "search_balance", False):
             parser.error("--record-prior: not with --search-balance (its plan sets the self-play flags)")
-        if getattr(args, "think_labels", False):
+        if getattr(args, "think_labels", False) and not forward_think:
             parser.error("--record-prior: not with --think-labels (the labels' reanalyse would rewrite the records "
                          "without the prior)")
     human = getattr(args, "human_data", []) or []
@@ -207,6 +228,14 @@ def trainer_args(args):
         weight = getattr(args, "final_material_weight", None)
         if weight is not None:
             extra += ["--final-material-weight", str(weight)]
+    if getattr(args, "optimistic_policy_head", False):
+        extra += ["--optimistic-policy-head"]
+        weight = getattr(args, "optimistic_policy_weight", None)
+        if weight is not None:
+            extra += ["--optimistic-policy-weight", str(weight)]
+        blend = getattr(args, "optimistic_blend", 0.0)
+        if blend > 0.0:
+            extra += ["--optimistic-blend", str(blend)]
     human = getattr(args, "human_data", []) or []
     if human:
         extra += ["--human-data", *[str(p) for p in human], "--human-weight", str(args.human_weight)]

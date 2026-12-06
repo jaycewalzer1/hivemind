@@ -8488,9 +8488,11 @@ JointActionCandidate Agent::run_search(Board& board, const vector<Engine*>& engi
                 // the last one finishes instead of sleeping out the interval:
                 // a short self-play search would otherwise idle its GPU
                 // stream for half an interval on average.
+                const int waitMs = options.search.smartPruningPermille > 0
+                    ? std::min(POLL_INTERVAL_MS, 2) : POLL_INTERVAL_MS;
                 std::unique_lock lock(workerMutex_);
                 workersDoneCv_.wait_for(
-                    lock, std::chrono::milliseconds(POLL_INTERVAL_MS),
+                    lock, std::chrono::milliseconds(waitMs),
                     [this] { return completedWorkerCount_ == activeWorkerCount_; });
             }
             // A verbose node search (go nodes, go infinite) reports as it
@@ -8525,6 +8527,66 @@ JointActionCandidate Agent::run_search(Board& board, const vector<Engine*>& engi
             if (!isPondering_.load(std::memory_order_relaxed)
                 && static_cast<size_t>(completedNodes) >= targetNodes) {
                 break;
+            }
+            if (options.search.smartPruningPermille > 0
+                && !isPondering_.load(std::memory_order_relaxed)
+                && !options.background
+                && !options.search.enableGumbelRootSearch
+                && completedNodes >= 32
+                && rootNode && rootNode->is_expanded()) {
+                const auto childVisits = rootNode->get_child_visits();
+                const auto children = rootNode->get_children();
+                const size_t numChildren = std::min(childVisits.size(), children.size());
+                const int excludedIdx = hybrid_excluded_index(
+                    options.search.qVetoDelta, options.search.qValueWeight, false);
+                int firstMax = 0, secondMax = 0;
+                int firstIdx = -1, secondIdx = -1;
+                size_t activeChildren = 0;
+                for (size_t i = 0; i < numChildren; ++i) {
+                    if (static_cast<int>(i) == excludedIdx) {
+                        continue;
+                    }
+                    ++activeChildren;
+                    if (childVisits[i] > firstMax) {
+                        secondMax = firstMax;
+                        secondIdx = firstIdx;
+                        firstMax = childVisits[i];
+                        firstIdx = static_cast<int>(i);
+                    } else if (childVisits[i] > secondMax) {
+                        secondMax = childVisits[i];
+                        secondIdx = static_cast<int>(i);
+                    }
+                }
+                if (firstIdx >= 0) {
+                    const bool forcedSingleMove = activeChildren == 1
+                        && excludedIdx < 0
+                        && !rootNode->has_unexpanded_candidates()
+                        && firstMax >= 32;
+                    bool prune = forcedSingleMove;
+                    if (!prune && completedNodes >= 64 && secondIdx >= 0) {
+                        const float factor = static_cast<float>(
+                            options.search.smartPruningPermille) / 1000.0f;
+                        const float remaining = targetNodes > static_cast<size_t>(completedNodes)
+                            ? static_cast<float>(targetNodes - static_cast<size_t>(completedNodes))
+                            : 0.0f;
+                        const float bestQ = rootNode->get_child_q(firstIdx);
+                        const float secondQ = rootNode->get_child_q(secondIdx);
+                        prune = factor > 0.0f
+                            && static_cast<float>(firstMax)
+                                   > static_cast<float>(secondMax) + remaining / factor
+                            && bestQ >= secondQ;
+                    }
+                    if (prune) {
+                        if (options.verbose) {
+                            const size_t saved = targetNodes > static_cast<size_t>(completedNodes)
+                                ? targetNodes - static_cast<size_t>(completedNodes) : 0;
+                            cout << "info string Smart pruning: saved "
+                                 << saved << " nodes" << endl;
+                        }
+                        running = false;
+                        break;
+                    }
+                }
             }
             if (completedNodes != lastCompletedNodes) {
                 lastCompletedNodes = completedNodes;

@@ -1129,6 +1129,13 @@ struct RuntimeConfig {
     // before the priors are normalised. Off (the default), or a network
     // without the output: the priors are as before, bit for bit.
     bool useWaitHead = false;
+    // v9 SmartPruningPermille (UCI SmartPruningPermille, 0..5000, default 0 =
+    // off): in node-budgeted searches (`go nodes N`), stop early once the
+    // leading root child's visits exceed secondMax + remainingNodes / factor
+    // (factor = smartPruningPermille / 1000.0f) and bestQ >= secondQ, or once
+    // a single-legal-action root has >= 32 visits. Saves real clock in arena
+    // play (charge = searched_nodes * ms_per_node); off in self-play.
+    int smartPruningPermille = 0;
 };
 
 /// RuntimeConfig::hybridEventLands: below every root child, below the hybrid sit only, never.

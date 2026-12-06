@@ -29,6 +29,9 @@
  */
 struct Wave2GameOptions {
     bool durativeTree = false;
+    // v9 (UCI RealJointTree): v3 joint-action expansion on four real seat
+    // clocks with wide timing, FlagLoss, and mutual-pass sit-off resolution.
+    bool realJointTree = false;
     bool sitGate = true;
     // UCI SitPlane always: the network's sit plane says every team may sit.
     bool sitPlaneAlways = false;
@@ -78,6 +81,9 @@ struct Wave2GameOptions {
     // every search (the arena's rule); any tree.
     bool ownPaceBelowRoot = false;
     bool waitNodeActingEval = false;
+    // v9 (UCI CollapseWaitNodes): forced-wait nodes in a durative tree are
+    // expanded inline with their single (pass, pass) edge without NN inference.
+    bool collapseWaitNodes = false;
     bool blockableCheckNotMate = false;
     // Real rules: false drops the fifty-move draw from the game and every
     // search (UCI FiftyMoveDraw); true (stock) keeps it.
@@ -98,10 +104,10 @@ struct Wave2GameOptions {
      * rule, not a clock option: alone it does not count either.
      */
     bool changes_search() const {
-        return durativeTree || !sitGate || sitPlaneAlways || flagLoss || !instantTransfer
-            || mateRaceByLanding || passCapK != 8 || teamTreeReuse || jointPlans
-            || planCarry || ownPaceBelowRoot || waitNodeActingEval
-            || hybrid.mode != HybridMode::OFF;
+        return durativeTree || realJointTree || !sitGate || sitPlaneAlways || flagLoss
+            || !instantTransfer || mateRaceByLanding || passCapK != 8 || teamTreeReuse
+            || jointPlans || planCarry || ownPaceBelowRoot || waitNodeActingEval
+            || collapseWaitNodes || hybrid.mode != HybridMode::OFF;
     }
 
     /** D5: the game's board (and so every search's copy) plays the arena's mate rule. */
@@ -149,6 +155,17 @@ struct Wave2GameOptions {
         }
         if (waitNodeActingEval && !durativeTree) {
             throw std::invalid_argument("--wait-node-acting-eval needs --durative-tree true");
+        }
+        if (collapseWaitNodes && !durativeTree) {
+            throw std::invalid_argument("--collapse-wait-nodes needs --durative-tree true");
+        }
+        if (realJointTree && durativeTree) {
+            throw std::invalid_argument(
+                "--real-joint-tree needs --durative-tree false");
+        }
+        if (realJointTree && hybrid.mode != HybridMode::OFF) {
+            throw std::invalid_argument(
+                "--hybrid-mode needs --real-joint-tree false");
         }
         if (teamTreeReuse && (!durativeTree || baseMix.empty())) {
             throw std::invalid_argument(
@@ -203,6 +220,7 @@ struct Wave2GameOptions {
         config.jointPlanFreePermille = jointPlanFreePermille;
         config.ownPaceBelowRoot = ownPaceBelowRoot;
         config.waitNodeActingEval = waitNodeActingEval;
+        config.collapseWaitNodes = collapseWaitNodes;
         return config;
     }
 };
@@ -236,6 +254,7 @@ inline bool parse_wave2_option(const std::string& option, const std::string& val
         throw std::invalid_argument(option + " expects true/false, got: " + value);
     };
     if (option == "--durative-tree") options.durativeTree = boolean();
+    else if (option == "--real-joint-tree") options.realJointTree = boolean();
     else if (option == "--sit-gate") options.sitGate = boolean();
     else if (option == "--sit-plane") {
         if (value != "lead" && value != "always") {
@@ -262,6 +281,7 @@ inline bool parse_wave2_option(const std::string& option, const std::string& val
     else if (option == "--plan-carry-permille") options.planCarryPermille = std::stoi(value);
     else if (option == "--own-pace-below-root") options.ownPaceBelowRoot = boolean();
     else if (option == "--wait-node-acting-eval") options.waitNodeActingEval = boolean();
+    else if (option == "--collapse-wait-nodes") options.collapseWaitNodes = boolean();
     else if (option == "--blockable-check-not-mate") options.blockableCheckNotMate = boolean();
     else if (option == "--fifty-move-draw") options.fiftyMoveDraw = boolean();
     else if (option == "--hybrid-mode") {
@@ -628,8 +648,29 @@ public:
      */
     TimeState search_clock(Stockfish::Color team, const std::array<Stockfish::Color, 2>& sides,
                            const std::array<bool, 4>& deciding) const {
-        return options_.durativeTree ? durative_clock(team, sides, deciding, options_.sitGate)
-                                     : v3_clock(team, sides, deciding);
+        if (options_.durativeTree) {
+            return durative_clock(team, sides, deciding, options_.sitGate);
+        }
+        if (options_.realJointTree) {
+            return real_joint_clock(team, sides, deciding, options_.sitGate);
+        }
+        return v3_clock(team, sides, deciding);
+    }
+
+    /** v9 (--opponent-stock-v3): exact stock v3 clock (SitGate on, SitPlane lead). */
+    TimeState stock_v3_clock(Stockfish::Color team,
+                             const std::array<bool, 4>& deciding) const {
+        return v3_base(team, deciding).with_sit_plane_always(false).with_sit_gate(true);
+    }
+
+    /** v9 (RealJointTree): joint-action tree on four real seat clocks. */
+    TimeState real_joint_clock(Stockfish::Color team,
+                               const std::array<Stockfish::Color, 2>& sides,
+                               const std::array<bool, 4>& deciding,
+                               bool sitGate) const {
+        const TimeState base = v3_base(team, deciding).with_sit_gate(sitGate);
+        return TimeState::real_joint(base, team, sides[0], sides[1],
+                                     durative_seats(team, sides, decision_budget(deciding)));
     }
 
     /**

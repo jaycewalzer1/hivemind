@@ -1822,6 +1822,13 @@ LeafSelection SearchThread::select_and_expand(
             // half (fix 2) becomes its seat's committed move.
             return durative_time_after(next, board, actingTeam, action);
         }
+        if (next.is_real_joint()) {
+            return next.after_real_joint(
+                actingTeam, action.moveA != Stockfish::MOVE_NONE,
+                action.moveB != Stockfish::MOVE_NONE,
+                board.hand_piece_type(BOARD_A, action.moveA),
+                board.hand_piece_type(BOARD_B, action.moveB));
+        }
         next.advance(actingTeam, board.on_turn_on_both_boards(actingTeam));
         if (runtimeConfig.hybridEventBoard >= 0 && &node == searchRoot) {
             // Spec v6 H3, step 4: below the root of a triggered search the
@@ -1845,6 +1852,43 @@ LeafSelection SearchThread::select_and_expand(
 
     // Root node has no incoming action, -1 means no child selected yet
     trajectoryBuffer.emplace_back(currentNode, JointActionCandidate(), -1);
+    int collapsedWaits = 0;
+
+    auto try_collapse_forced_wait = [&]() -> bool {
+        if (!pathTime.collapse_wait_nodes() || currentNode.get() == searchRoot
+            || !hasEvaluationReservation || collapsedWaits >= 8
+            || currentNode->get_node_type() != NodeType::UNSOLVED) {
+            return false;
+        }
+        const Stockfish::Color leafTeam = currentNode->get_team_to_play();
+        if (pathTime.outcome_for(leafTeam).has_value()) {
+            return false;
+        }
+        if (!leaf_turn(board, leafTeam, pathTime).forcedWait) {
+            return false;
+        }
+        const Stockfish::Color rootTeam =
+            verdictTeam.value_or(searchRoot->get_team_to_play());
+        if (classify_terminal_position(board, leafTeam, rootTeam, pathTime,
+                                       {1, 1}) != TerminalOutcome::NONE) {
+            return false;
+        }
+        const uint64_t leafHash = board.search_hash_key(leafTeam, pathTime);
+        const uint32_t expansionKey =
+            durative_expansion_key(board, leafTeam, pathTime);
+        static const std::vector<Stockfish::Move> kPassActions = {
+            Stockfish::MOVE_NONE};
+        static const std::vector<float> kUnitPrior = {1.0f};
+        static const std::vector<uint8_t> kNoCapture = {0};
+        expand_leaf_node(currentNode.get(), kPassActions, kPassActions,
+                         kUnitPrior, kUnitPrior, true, true, false,
+                         kNoCapture, kNoCapture, {}, {}, 0, leafHash,
+                         expansionKey);
+        currentNode->release_evaluation_reservation();
+        hasEvaluationReservation = false;
+        ++collapsedWaits;
+        return true;
+    };
 
     while (true) {
         if (blockedNodes && blockedNodes->contains(currentNode.get())) {
@@ -1872,6 +1916,9 @@ LeafSelection SearchThread::select_and_expand(
                     continue;
                 }
                 hasEvaluationReservation = true;
+            }
+            if (try_collapse_forced_wait()) {
+                continue;
             }
             break;
         }
@@ -1931,6 +1978,13 @@ LeafSelection SearchThread::select_and_expand(
                     currentNode = nextNode;
                     hasEvaluationReservation = false;
                     continue;
+                }
+                if (pathTime.collapse_wait_nodes() && expandedChildReserved) {
+                    currentNode = nextNode;
+                    hasEvaluationReservation = true;
+                    if (try_collapse_forced_wait()) {
+                        continue;
+                    }
                 }
                 
                 // Return the newly expanded leaf

@@ -1364,10 +1364,11 @@ SeatClockGameResult play_seat_clock_game(
             // Spec v7: the league's opponent searches on its own engines,
             // and only the learner's searches are written.
             const bool opponent = league && static_cast<int>(team) != learner;
+            const bool stockOpponent = opponent && config.opponentStockV3;
             const std::vector<Engine*>& teamEngines = opponent ? opponentEngines : threadEngines;
             double thinkScale = 1.0;
             bool thinkMissing = false;
-            if (config.thinkPolicy) {
+            if (config.thinkPolicy && !stockOpponent) {
                 thinkMissing = !think_policy_scale(*teamEngines.front(), board, team, clock,
                                                    event.seats, thinkScale);
                 if (pace && thinkScale != 1.0) {
@@ -1399,7 +1400,7 @@ SeatClockGameResult play_seat_clock_game(
             }
             const size_t teamIndex = team == Stockfish::WHITE ? 0 : 1;
             Agent& agent = agents[agent_index(team)];
-            const bool teamTreeReuse = config.wave2.teamTreeReuse;
+            const bool teamTreeReuse = config.wave2.teamTreeReuse && !stockOpponent;
             if (!teamTreeReuse) {
                 agent.reset_search_state();
             }
@@ -1447,7 +1448,7 @@ SeatClockGameResult play_seat_clock_game(
                     config.treeReuseMinNewFraction
                     * static_cast<double>(searchOptions.targetNodes))));
             }
-            if (config.wave2.planCarry) {
+            if (config.wave2.planCarry && !stockOpponent) {
                 // Fix 3: the partner's remembered half biases this root.
                 searchOptions.planCarry = true;
                 searchOptions.planCarryPermille = config.wave2.planCarryPermille;
@@ -1473,9 +1474,12 @@ SeatClockGameResult play_seat_clock_game(
             }
             // Wait head (off unless --wait-head): both teams; an opponent
             // network without the output (it13) adds nothing.
-            searchOptions.search.useWaitHead = config.waitHead;
-            searchOptions.clock = clock;
-            if (config.wave2.hybrid.mode != HybridMode::OFF) {
+            searchOptions.search.useWaitHead = config.waitHead && !stockOpponent;
+            const TimeState searchClock = stockOpponent
+                ? game.stock_v3_clock(team, event.seats) : clock;
+            const bool searchTimeAdvantage = searchClock.can_sit(team);
+            searchOptions.clock = searchClock;
+            if (config.wave2.hybrid.mode != HybridMode::OFF && !stockOpponent) {
                 // Spec v6: the trigger reads this decision's durative clock.
                 searchOptions.hybrid.knobs = config.wave2.hybrid;
                 searchOptions.hybrid.clock = game.hybrid_clock(team, sides, event.seats);
@@ -1500,8 +1504,40 @@ SeatClockGameResult play_seat_clock_game(
                 state.deep = cap.deep;
                 state.masked = cap.masked;
             }
-            const JointActionCandidate choice = agent.run_search(
-                board, teamEngines, team, hasTimeAdvantage, searchOptions);
+            JointActionCandidate choice;
+            {
+                struct StockBoardRuleGuard {
+                    Board& target;
+                    const Wave2GameOptions& wave2;
+                    bool active;
+                    StockBoardRuleGuard(Board& b, const Wave2GameOptions& w, bool on)
+                        : target(b), wave2(w), active(on) {
+                        if (active) {
+                            target.set_blockable_check_not_mate(false);
+                            target.set_fifty_move_draw(true);
+                        }
+                    }
+                    ~StockBoardRuleGuard() {
+                        if (active) {
+                            wave2.apply_board_rules(target);
+                        }
+                    }
+                } ruleGuard(board, config.wave2, stockOpponent);
+                choice = agent.run_search(
+                    board, teamEngines, team, searchTimeAdvantage, searchOptions);
+            }
+            if (stockOpponent && agent.search_status() != GameStatus::ONGOING) {
+                // Under v3's mate/50-move rules the root looked terminal (e.g.
+                // a drop-blockable check when SitGate barred sitting), while
+                // adjudicate_game above said the real-rules game is ONGOING.
+                // Re-search with the game's real board rules and sit right so
+                // the opponent produces a legal real-rules action/wait.
+                agent.reset_search_state();
+                SearchOptions fallbackOptions = searchOptions;
+                fallbackOptions.clock = searchClock.with_sit_gate(false);
+                choice = agent.run_search(
+                    board, teamEngines, team, true, fallbackOptions);
+            }
             ++result.searches;
             result.opponentSearches += opponent ? 1 : 0;
             if (!opponent && config.thinkPolicy) {
@@ -1544,6 +1580,7 @@ SeatClockGameResult play_seat_clock_game(
                 SearchObservation seen;
                 seen.team = static_cast<int>(teamIndex);
                 seen.opponent = opponent;
+                seen.opponentStockV3 = stockOpponent;
                 seen.jitteredNodes = jitteredNodes;
                 seen.targetNodes = searchOptions.targetNodes;
                 seen.k = k;
@@ -1819,8 +1856,9 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
     if ((config.pace.active() || league) && !config.wave2.seat_clocks()) {
         throw std::invalid_argument("--pace-k-min and --opponent-model need seat clocks (--base-mix)");
     }
-    if (!league && (config.learnerTeam != -1 || config.opponentK != 0)) {
-        throw std::invalid_argument("--learner-team and --opponent-k need --opponent-model");
+    if (!league && (config.learnerTeam != -1 || config.opponentK != 0 || config.opponentStockV3)) {
+        throw std::invalid_argument(
+            "--learner-team, --opponent-k and --opponent-stock-v3 need --opponent-model");
     }
     if (config.learnerTeam < -1 || config.learnerTeam > 1 || config.opponentK < 0) {
         throw std::invalid_argument("Invalid --learner-team or --opponent-k");
@@ -1839,8 +1877,10 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
             || all.size() != engines.size() + opponentEngines.size()) {
             throw std::invalid_argument("League self-play needs one distinct opponent engine per engine");
         }
-        if (opponentEngines.front()->wideInputs() != engines.front()->wideInputs()) {
-            // The game hands both teams the same clock planes.
+        if (opponentEngines.front()->wideInputs() != engines.front()->wideInputs()
+            && !(config.opponentStockV3 && !opponentEngines.front()->wideInputs())) {
+            // The game hands both teams the same clock planes unless the
+            // opponent explicitly plays narrow stock v3 (--opponent-stock-v3).
             throw std::invalid_argument("The opponent network must match the learner's inputs (wide or not)");
         }
     }
@@ -2393,6 +2433,12 @@ int run_selfplay(const std::vector<Engine*>& engines, const SelfPlayConfig& conf
                         DurativeConfig durative = config.wave2.durative_config();
                         durative.rootMoveTimeMs = time.next_move_time_ms(team);
                         searchOptions.clock = TimeState::durative(
+                            time, team, board.side_to_move(BOARD_A),
+                            board.side_to_move(BOARD_B), durative);
+                    } else if (config.wave2.realJointTree) {
+                        DurativeConfig durative = config.wave2.durative_config();
+                        durative.rootMoveTimeMs = time.next_move_time_ms(team);
+                        searchOptions.clock = TimeState::real_joint(
                             time, team, board.side_to_move(BOARD_A),
                             board.side_to_move(BOARD_B), durative);
                     }

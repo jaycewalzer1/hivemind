@@ -1128,6 +1128,12 @@ int run_tournament(
                     options.clock = TimeState::durative(
                         time, team, board.side_to_move(BOARD_A),
                         board.side_to_move(BOARD_B), durative);
+                } else if (config.wave2.realJointTree) {
+                    DurativeConfig durative = config.wave2.durative_config();
+                    durative.rootMoveTimeMs = time.next_move_time_ms(team);
+                    options.clock = TimeState::real_joint(
+                        time, team, board.side_to_move(BOARD_A),
+                        board.side_to_move(BOARD_B), durative);
                 }
             }
             const auto searchStart = std::chrono::steady_clock::now();
