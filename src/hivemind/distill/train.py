@@ -18,6 +18,7 @@ checkpoint by validation loss is exported to ONNX with the same inputs and
 outputs as the teacher, so the engine loads it with --model.
 """
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -46,10 +47,19 @@ TERMS = ("policy_a", "policy_b", "wdl", "value", "moves_left", "arrivals", "thin
 ARRIVALS_TYPE_WEIGHTS = (1.0, 2.0, 2.0, 2.0, 4.0)
 
 
+def amp_autocast_dtype(device):
+    """bfloat16 on Ampere+ (SM >= 8.0), float16 on Turing/Volta (SM < 8.0) where
+    PyTorch emulates bfloat16 in software (~30x slower and skipped by torch.compile)."""
+    if device.type != "cuda":
+        return torch.bfloat16
+    major, _ = torch.cuda.get_device_capability(device)
+    return torch.bfloat16 if major >= 8 else torch.float16
+
+
 def arrivals_loss(predicted, target):
     """Per-row weighted mean squared error over the 20 arrival counts."""
-    weights = predicted.new_tensor(ARRIVALS_TYPE_WEIGHTS).repeat(4)
-    return ((predicted.float() - target) ** 2 * weights).sum(1) / weights.sum()
+    weights = predicted.float().new_tensor(ARRIVALS_TYPE_WEIGHTS).repeat(4)
+    return ((predicted.float() - target.float()) ** 2 * weights).sum(1) / weights.sum()
 
 
 def think_gain_loss(logits, target, mask):
@@ -518,7 +528,8 @@ def evaluate(model, dataset, weights, batch_size=2048, heads=None):
     for start in range(0, len(dataset), batch_size):
         index = torch.arange(start, min(start + batch_size, len(dataset)), device=dataset.device)
         batch = dataset.batch(index)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dataset.device.type == "cuda"):
+        amp_dtype = amp_autocast_dtype(dataset.device)
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=dataset.device.type == "cuda"):
             per_row, (value, policy_a, policy_b) = (_loss_rows(model, batch, heads=heads) if heads is not None
                                                     else _loss_rows(model, batch))
         for name, (loss, valid) in per_row.items():
@@ -779,6 +790,8 @@ def main():
                             "selfplay --record-prior) is weighted by KL against that prior; the others against "
                             "--surprise-prior's, recomputed")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume from out/resume.pt when present and matching total_steps")
     parser.add_argument("--no-compile", action="store_true",
                         help="Skip torch.compile of the residual blocks (about 1.5x slower)")
     args = parser.parse_args()
@@ -930,7 +943,9 @@ def main():
             source = args.kl_anchor_model or DESTINATIONS["clock-it13-checkpoint"]
             if not Path(source).is_file():
                 raise SystemExit(f"--kl-anchor-weight: no anchor checkpoint at {source}")
-            anchor = load_twin_board_checkpoint(source, think_gain=False, wait_head=False)[0].eval()
+            anchor = load_twin_board_checkpoint(
+                source, think_gain=False, wait_head=False, opp_reply_head=False,
+                final_material_head=False, optimistic_policy_head=False)[0].eval()
             for parameter in anchor.parameters():
                 parameter.requires_grad_(False)
             if anchor.planes_per_board != model.planes_per_board:
@@ -1087,6 +1102,25 @@ def main():
               f"({sum(chunk_positions(path) for path in replay_pool)} positions), "
               f"{replay_rows}/{args.batch_size} of each batch", flush=True)
 
+    # An epoch is one pass over the raw data, or over the search data without it.
+    steps_per_epoch = max(1, positions // raw_rows if raw_rows else search_positions // search_rows)
+    total_steps = args.steps if args.steps else int(args.epochs * steps_per_epoch)
+    init_sha = (hashlib.sha256(Path(args.init).read_bytes()).hexdigest()
+                if args.init and Path(args.init).is_file() else None)
+    resume_path = args.out / "resume.pt"
+    resume_meta_path = args.out / "resume.json"
+    resume_ckpt = None
+    if args.resume and resume_path.is_file():
+        try:
+            cand = torch.load(resume_path, map_location="cpu", weights_only=False)
+            if (cand.get("total_steps") == total_steps
+                    and cand.get("init_sha256") == init_sha
+                    and 0 < int(cand.get("step", 0)) < total_steps):
+                model.load_state_dict(cand["model"])
+                resume_ckpt = cand
+        except Exception as exc:
+            print(f"warning: ignoring unreadable {resume_path}: {exc}", flush=True)
+
     model = model.to(device)
     if heads is not None and heads.anchor is not None:
         heads.anchor = heads.anchor.to(device)
@@ -1094,12 +1128,21 @@ def main():
         heads.prior = heads.prior.to(device)
     if heads is not None and heads.pass_ref is not None:
         heads.pass_ref = heads.pass_ref.to(device)
+    amp_dtype = amp_autocast_dtype(device)
+    use_scaler = device.type == "cuda" and amp_dtype == torch.float16
+    if device.type == "cuda":
+        print(f"precision: cuda autocast {amp_dtype}" + (" + GradScaler" if use_scaler else ""), flush=True)
     if device.type == "cuda" and not args.no_compile:
         # In place, so state_dict keys are unchanged. The whole model does not
         # compile (its heads return views of shared tensors).
         torch.backends.cudnn.benchmark = True
         for block in model.blocks:
             block.compile()
+        if heads is not None:
+            for side_net in (heads.anchor, heads.prior, heads.pass_ref):
+                if side_net is not None and hasattr(side_net, "blocks"):
+                    for block in side_net.blocks:
+                        block.compile()
     print(f"{size}: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     optimizer = torch.optim.AdamW(parameter_groups(model, args.lr, args.trunk_lr), lr=args.lr,
                                   weight_decay=args.weight_decay)
@@ -1107,30 +1150,85 @@ def main():
     if args.trunk_lr is not None:
         print(f"learning rates: trunk {args.trunk_lr}, heads {args.lr}"
               + (", wide new-plane stem weights at the heads' rate" if new_inputs.active else ""), flush=True)
-    # An epoch is one pass over the raw data, or over the search data without it.
-    steps_per_epoch = max(1, positions // raw_rows if raw_rows else search_positions // search_rows)
-    total_steps = args.steps if args.steps else int(args.epochs * steps_per_epoch)
     warmup = min(1000, total_steps // 20)
     schedule = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda step: min(1.0, (step + 1) / max(1, warmup))
         * (0.5 * (1 + math.cos(math.pi * min(step, total_steps) / total_steps)) * 0.99 + 0.01))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    best, history, started = math.inf, [], time.time()
-    for step in range(1, total_steps + 1):
+    start_step = 1
+    best, history, elapsed_before = math.inf, [], 0.0
+    if resume_ckpt is not None:
+        optimizer.load_state_dict(resume_ckpt["optimizer"])
+        schedule.load_state_dict(resume_ckpt["schedule"])
+        if use_scaler and resume_ckpt.get("scaler") is not None:
+            scaler.load_state_dict(resume_ckpt["scaler"])
+        best = float(resume_ckpt.get("best", math.inf))
+        history = list(resume_ckpt.get("history", []))
+        elapsed_before = float(resume_ckpt.get("elapsed", 0.0))
+        start_step = int(resume_ckpt["step"]) + 1
+        rotation = np.random.default_rng(args.seed + start_step)
+        print(f"resumed from {resume_path} at step {start_step}/{total_steps} (best {best:.5f})", flush=True)
+        resume_ckpt = None
+
+    ckpt_every = max(1, min(args.eval_every, 1500))
+    started = time.time() - elapsed_before
+
+    def save_resume(curr_step):
+        if curr_step >= total_steps:
+            return
+        tmp_pt = args.out / "resume.pt.tmp"
+        tmp_meta = args.out / "resume.json.tmp"
+        elapsed_now = round(time.time() - started, 2)
+        torch.save({
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "schedule": schedule.state_dict(),
+            "scaler": scaler.state_dict() if use_scaler else None,
+            "step": curr_step,
+            "total_steps": total_steps,
+            "init_sha256": init_sha,
+            "best": best,
+            "history": history,
+            "elapsed": elapsed_now,
+        }, tmp_pt)
+        tmp_pt.replace(resume_path)
+        tmp_meta.write_text(json.dumps({
+            "init_sha256": init_sha,
+            "total_steps": total_steps,
+            "step": curr_step,
+            "elapsed": elapsed_now,
+        }) + "\n")
+        tmp_meta.replace(resume_meta_path)
+
+    for step in range(start_step, total_steps + 1):
         batch = next_batch()
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda"):
             # Lambda 0 makes the same call as before the flag existed.
             total, _, _ = (losses(model, batch, weights, q_blend=args.search_q_blend, **head_kwargs)
                            if args.search_q_blend else losses(model, batch, weights, **head_kwargs))
         optimizer.zero_grad(set_to_none=True)
-        total.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-        new_inputs.save()
-        optimizer.step()
-        new_inputs.apply()
-        schedule.step()
+        if use_scaler:
+            scaler.scale(total).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            new_inputs.save()
+            old_scale = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            new_inputs.apply()
+            if scaler.get_scale() >= old_scale or getattr(optimizer, "_step_count", 0) > 0:
+                schedule.step()
+        else:
+            total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            new_inputs.save()
+            optimizer.step()
+            new_inputs.apply()
+            schedule.step()
 
-        if step % args.eval_every == 0 or step == total_steps:
+        is_eval = (step % args.eval_every == 0 or step == total_steps)
+        if is_eval:
             metrics = (evaluate(model, val, weights, batch_size=args.eval_batch_size, **head_kwargs)
                        if val is not None else {})
             if train_probe is not None:
@@ -1157,10 +1255,15 @@ def main():
                 torch.save({"model": model.state_dict(), "size": size, "variant": variant,
                             "step": step, "selection_loss": selection},
                            args.out / "best.pt")
+            save_resume(step)
+        elif step % ckpt_every == 0:
+            save_resume(step)
 
     torch.save({"model": model.state_dict(), "size": size, "variant": variant}, args.out / "last.pt")
     (args.out / "history.json").write_text(json.dumps(history, indent=1))
     export(args.out, size, checkpoint_name=f"{args.export}.pt", optimistic_blend=args.optimistic_blend)
+    resume_path.unlink(missing_ok=True)
+    resume_meta_path.unlink(missing_ok=True)
 
 
 OUTPUT_NAMES = ("value", "pi_a", "pi_b", "auxiliary_out", "wdl_out", "moves_left")

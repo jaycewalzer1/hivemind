@@ -815,7 +815,35 @@ class Loop:
                 gpus = (self.balance_plan_marker() or {}).get("gpus_per_job", 1.0)
                 marker["wall_s"], marker["gpu_s"] = round(wall, 3), round(wall * gpus, 3)
         self.mark(name, marker)
+        self.think_label_segment(name)
         self.archive(self.n)
+
+    def think_label_segment(self, name):
+        """Label a finished non-val segment right on the GPU that played it, parallelizing
+        think_labels across all self-play workers. Non-fatal: think_labels() after self-play
+        verifies and completes any remaining segments."""
+        if name == "val" or not self.option("think_on"):
+            return
+        command = hook("think").label_command(self.args, self.n, self.it, self.generator_sp1,
+                                              self.args.selfplay_engine)
+        if command is None:
+            return
+        command = [*map(str, command), "--segments", name]
+        log = self.it / "search" / "logs" / f"think_{name}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with self.heartbeat():
+                result = subprocess.run(command, cwd=PROJECT_ROOT, capture_output=True, text=True)
+            with log.open("a") as stream:
+                stream.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} exit {result.returncode}\n"
+                             f"{result.stdout}{result.stderr}")
+            report = last_json_line(result.stdout)
+            if not result.returncode and report is not None:
+                self.log(f"it{self.n} {name} think labels: {json.dumps(report)}")
+            else:
+                self.log(f"it{self.n} {name} think labels deferred to post-selfplay (exit {result.returncode})")
+        except Exception as error:
+            self.log(f"it{self.n} {name} think labels deferred to post-selfplay ({error!r})")
 
     def external_segment(self, name, games, seed, data, records, spec, generator):
         """--exploit fairy: a planned segment with "external" runs its command (talisman cluster/fairy_segment.sh:
@@ -1277,10 +1305,19 @@ class Loop:
         steps, fraction = train.plan(npos, opos, self.args.new_passes, self.args.replay_passes,
                                      self.args.batch_size)
         out, log = self.arms / "C", self.arms / "C.log"
-        self.aside(out, log)
+        resuming_train = False
+        if (out / "resume.pt").is_file() and (out / "resume.json").is_file():
+            try:
+                rmeta = json.loads((out / "resume.json").read_text())
+                resuming_train = (rmeta.get("init_sha256") == sha256(init)
+                                  and rmeta.get("total_steps") == steps)
+            except (OSError, ValueError):
+                resuming_train = False
+        if not resuming_train:
+            self.aside(out, log)
         self.wait_for_quiet()
-        self.log(f"it{self.n} training: {steps} steps from {init}, {npos} new positions "
-                 f"x{self.args.new_passes}, {opos} replay positions x{self.args.replay_passes} "
+        self.log(f"it{self.n} training{' (resuming)' if resuming_train else ''}: {steps} steps from {init}, "
+                 f"{npos} new positions x{self.args.new_passes}, {opos} replay positions x{self.args.replay_passes} "
                  f"(replay share {fraction}, {len(old)} dirs, batch {self.args.batch_size})"
                  + ("" if balance is None else f", search balance steps rule {rule}, trainer args "
                     f"{' '.join(balance.get('trainer_args') or []) or 'none'}"))
@@ -1292,12 +1329,13 @@ class Loop:
                                         self.args.batch_size, trainer_extras.train_seed(self.args, self.n),
                                         out, self.teacher_val,
                                         lr=self.option("lr"), trunk_lr=self.option("trunk_lr"),
-                                        extra=(["--arrivals-weight", str(self.option("arrivals_weight"))]
-                                               if self.option("wide") else [])
+                                        extra=(["--resume"] if resuming_train else [])
+                                        + (["--arrivals-weight", str(self.option("arrivals_weight"))]
+                                           if self.option("wide") else [])
                                         + [str(a) for a in (balance or {}).get("trainer_args") or []]
                                         + self.think_trainer_args()
                                         + time_strength.trainer_args(self.args) + extras)
-        with log.open("w") as stream:
+        with log.open("a" if resuming_train else "w") as stream:
             if subprocess.run(command, cwd=PROJECT_ROOT, stdout=stream, stderr=subprocess.STDOUT,
                               env={**os.environ, **train.TRAINING_ENV}).returncode:
                 raise StageFailed(f"training failed (see {log})")

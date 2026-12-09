@@ -228,12 +228,13 @@ def search(job, dump, indices, offsets, wave2_args, root, prefix):
     return dict(zip(ordered, tops)), stats
 
 
-def write_labels(path, record_index, label, mask):
+def write_labels(path, record_index, label, mask, stats=None):
     """think_labels.npz, atomically (hivemind.distill.data reads it next to the chunks)."""
     import numpy as np
     path = Path(path)
     temporary = path.with_name(path.name + ".tmp.npz")
-    np.savez(temporary, record_index=record_index, label=label, mask=mask)
+    extra = {"stats": np.asarray(stats, dtype=np.float64)} if stats is not None else {}
+    np.savez(temporary, record_index=record_index, label=label, mask=mask, **extra)
     temporary.replace(path)
 
 
@@ -251,11 +252,15 @@ def label_segment(args, it, name, job, log):
     if target.is_file() and not args.force:
         with np.load(target) as saved:
             label, mask = saved["label"], saved["mask"]
+            st = saved["stats"] if "stats" in saved else None
+        comp = int(st[0]) if st is not None and len(st) >= 3 else 0
+        diff = int(st[1]) if st is not None and len(st) >= 3 else 0
+        gs = round(float(st[2]), 3) if st is not None and len(st) >= 3 else 0.0
         log(f"{name}: labels exist, kept ({target})")
         return {"segment": name, "records": total, "labelled": int(mask.any(1).sum()),
                 "positives": [float((label[:, b] * mask[:, b]).sum()) for b in range(2)],
-                "boards": [int(mask[:, b].sum()) for b in range(2)], "compared": 0, "differ": 0,
-                "gpu_s": 0.0, "kept": True}
+                "boards": [int(mask[:, b].sum()) for b in range(2)], "compared": comp, "differ": diff,
+                "gpu_s": gs, "kept": True}
     marker = it / "stages" / f"{name}.done"
     wave2_args = reanalyse.wave2_engine_args(json.loads(marker.read_text())) if marker.is_file() else []
     every = reanalyse.read_states(states, total, wanted=set())
@@ -282,7 +287,7 @@ def label_segment(args, it, name, job, log):
         compared, differ = disagreement(base, repeat)
         gpu_s += repeat_stats["gpu_s"]
     record_index, label, mask = make_labels(base, deep)
-    write_labels(target, record_index, label, mask)
+    write_labels(target, record_index, label, mask, stats=(compared, differ, round(gpu_s, 3)))
     summary = {"segment": name, "records": total, "labelled": int(mask.any(1).sum()),
                "positives": [float((label[:, b] * mask[:, b]).sum()) for b in range(2)],
                "boards": [int(mask[:, b].sum()) for b in range(2)], "compared": compared, "differ": differ,
@@ -305,7 +310,10 @@ def labels(args):
     if not model.is_file():
         raise SystemExit(f"no model at {model}")
     sha = reanalyse.sha256(model)
-    model_copy = reanalyse.private_model_copy(model, it / "search" / WORK_NAME / "model", sha)
+    model_dir = (it / "search" / WORK_NAME / names[0] / "model"
+                 if args.segments and len(names) == 1
+                 else it / "search" / WORK_NAME / "model")
+    model_copy = reanalyse.private_model_copy(model, model_dir, sha)
     job = SimpleNamespace(engine=Path(args.engine), model_copy=model_copy, nodes=0,
                           parallel_engines=args.parallel_engines, dirichlet=False, replay_noise=False,
                           engine_extra=shlex.split(args.engine_extra), timeout=args.timeout, gpus=args.gpus)
