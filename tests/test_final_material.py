@@ -130,6 +130,34 @@ def test_the_term_masks_unlabelled_rows():
     assert valid.tolist() == [1, 0, 1] and torch.allclose(loss, torch.ones(3))
 
 
+def test_resumed_seat_clocks_deduplicates_replayed_and_longer_aborted_games(segment):  # noqa: F811
+    from hivemind.cli.balance import record_games
+    from hivemind.distill.timing import read_seat_rows
+    directory = segment / "train" / "seg00"
+    records_dir = segment / "train_run" / "seg00"
+    seat = records_dir / "seat_clocks.tsv"
+    lines = seat.read_text().splitlines()
+    header, body = lines[0], lines[1:]
+    base_games, base_teams = opp_reply.record_teams(records_dir, len(body))
+
+    # Simulate an interrupted uncheckpointed tail starting at the last game (plus an extra trailing record
+    # from a longer aborted playout) followed by a --resume replay of that final game.
+    last_game = str(int(base_games[-1]))
+    prefix = [ln for ln in body if ln.split("\t", 1)[0] != last_game]
+    tail = [ln for ln in body if ln.split("\t", 1)[0] == last_game]
+    extra_cols = tail[-1].split("\t")
+    extra_cols[1] = str(int(extra_cols[1]) + 1)
+    aborted_tail = [*tail, "\t".join(extra_cols)]
+    seat.write_text("\n".join([header, *prefix, *aborted_tail, *tail]) + "\n")
+
+    games, teams = opp_reply.record_teams(records_dir, len(body))
+    assert np.array_equal(games, base_games) and np.array_equal(teams, base_teams)
+    assert len(read_seat_rows(seat)["team"]) == len(body)
+    assert record_games(seat) == (base_games - 1).tolist()
+    summary = final_material.write_labels(directory, force=True)
+    assert summary["records"] == len(body) and "kept" not in summary
+
+
 # --- whole trainer runs -----------------------------------------------------------------------
 
 def test_a_default_run_is_bit_identical_to_before(base_train, segment, tmp_path, monkeypatch):  # noqa: F811

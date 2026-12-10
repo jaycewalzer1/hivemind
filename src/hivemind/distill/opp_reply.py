@@ -47,8 +47,9 @@ def record_teams(records_dir, total):
     seat = records_dir / "seat_clocks.tsv"
     states = records_dir / "states.jsonl"
     if seat.is_file():
-        with seat.open() as stream:
-            for row in csv.DictReader(stream, delimiter="\t"):
+        from hivemind.distill.timing import dedup_seat_rows
+        with seat.open(newline="") as stream:
+            for row in dedup_seat_rows(csv.DictReader(stream, delimiter="\t")):
                 rows.append((int(row["game"]), int(row["record"]), int(row["team"])))
         where = seat
     elif states.is_file():

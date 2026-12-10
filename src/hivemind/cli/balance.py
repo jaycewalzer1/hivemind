@@ -273,12 +273,10 @@ def merge_chunks(paths, out):
 
 def record_games(seat_clocks):
     """The 0-based game index of every record of a segment, in record order (seat_clocks.tsv rows sorted by
-    (game, record), a resumed run's repeated rows counted once: hivemind.distill.timing.read_seat_rows)."""
-    keys = {}
+    (game, record), a resumed run's repeated rows counted once: hivemind.distill.timing.dedup_seat_rows)."""
+    from hivemind.distill.timing import dedup_seat_rows
     with open(seat_clocks, newline="") as stream:
-        for row in csv.DictReader(stream, delimiter="\t"):
-            keys[(int(row["game"]), int(row["record"]))] = None
-    return [game - 1 for game, _ in sorted(keys)]
+        return [int(row["game"]) - 1 for row in dedup_seat_rows(csv.DictReader(stream, delimiter="\t"))]
 
 
 def half_subset(src_dir, seat_clocks, half, out_dir):

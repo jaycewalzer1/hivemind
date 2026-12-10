@@ -50,6 +50,24 @@ def _columns(kind):
     return [f"{kind}_{pocket}_{piece}" for pocket in POCKETS for piece in PIECES]
 
 
+def dedup_seat_rows(rows):
+    """Deduplicate seat_clocks.tsv rows in (game, record) order across --resume
+    replays: when a game restarts at record 0 with game <= max_game, drop all
+    buffered games >= game from the interrupted tail."""
+    by_game = {}
+    max_game = 0
+    for row in rows:
+        g, r = int(row["game"]), int(row["record"])
+        if r == 0 and g <= max_game:
+            for k in [k for k in by_game if k >= g]:
+                del by_game[k]
+            max_game = g
+        elif g > max_game:
+            max_game = g
+        by_game.setdefault(g, {})[r] = row
+    return [by_game[g][r] for g in sorted(by_game) for r in sorted(by_game[g])]
+
+
 def read_seat_rows(path):
     """The rows of a seat_clocks.tsv as arrays in record order: team [N],
     clocks [N, 4] (team-relative: ours A, theirs A, ours B, theirs B),
@@ -59,10 +77,7 @@ def read_seat_rows(path):
         rows = list(csv.DictReader(stream, delimiter="\t"))
     if rows and "board_elapsed_a" not in rows[0]:
         raise ValueError(f"{path}: no wave 2b columns (an engine from before wave 2b)")
-    by_key = {}
-    for row in rows:
-        by_key[(int(row["game"]), int(row["record"]))] = row
-    ordered = [by_key[key] for key in sorted(by_key)]
+    ordered = dedup_seat_rows(rows)
     n = len(ordered)
     team = np.array([int(row["team"]) for row in ordered], np.int64)
     clocks = np.zeros((n, 4), np.float32)
