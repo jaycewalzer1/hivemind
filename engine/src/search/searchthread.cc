@@ -265,9 +265,19 @@ TerminalOutcome classify_terminal_position(Board& board,
     const bool opponentHasTimeAdvantage = time.can_sit(~teamToPlay);
     Board::LegalMoveCache legalMoveCache;
 
-    if (board.is_checkmate(
-            ~teamToPlay, opponentHasTimeAdvantage, &legalMoveCache,
-            partnerBoardAgnostic)) {
+    const bool opponentIsMated = board.is_checkmate(
+        ~teamToPlay, opponentHasTimeAdvantage, &legalMoveCache,
+        partnerBoardAgnostic);
+    bool matingTeamMustStillMove = false;
+    if (opponentIsMated && allowMatedTeamToMove) {
+        const bool aOnTurn = board.side_to_move(BOARD_A) == teamToPlay;
+        const bool bOnTurn = board.side_to_move(BOARD_B) == ~teamToPlay;
+        const bool canWait = is_double_sit_legal(teamToPlayHasTimeAdvantage, aOnTurn, bOnTurn);
+        const bool hasMove = (aOnTurn && board.has_any_legal_move(BOARD_A))
+            || (bOnTurn && board.has_any_legal_move(BOARD_B));
+        matingTeamMustStillMove = !canWait && hasMove;
+    }
+    if (opponentIsMated && !matingTeamMustStillMove) {
         if (endInPly) {
             *endInPly = 1;
         }

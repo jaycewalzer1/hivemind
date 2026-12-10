@@ -385,6 +385,25 @@ def test_labels_search_at_the_reference_budget_under_think_policy(iteration, mon
         assert state["target_nodes"] == state["think_ref_nodes"]
 
 
+def test_single_segment_labels_keeps_private_model_copy_across_aside(iteration, monkeypatch):
+    it, model, _ = iteration
+    # Pre-populate stale work dir for seg00 so reanalyse.aside(work / "seg00", ...) actually moves it.
+    stale = it / "search" / think.WORK_NAME / "seg00" / "base"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "leftover.txt").write_text("stale")
+    checked = []
+
+    def fake_search(job, dump, indices, offsets, wave2_args, root, prefix):
+        assert job.model_copy.is_file(), f"model_copy missing during {prefix}: {job.model_copy}"
+        checked.append(prefix)
+        return {i: (1, None) for i in indices}, {"gpu_s": 0.1}
+
+    monkeypatch.setattr(think, "search", fake_search)
+    rc = think.main(["labels", "--it", str(it), "--iteration", "2", "--model", str(model),
+                     "--engine", "hm", "--fraction", "0.5", "--segments", "seg00"])
+    assert rc == 0 and checked[:2] == ["base", "deep"]
+
+
 def test_reference_dump_keeps_lines_without_a_reference_byte_exact():
     from types import SimpleNamespace
     dump = SimpleNamespace(records={0: '{"type": "record", "target_nodes": 800, "x": 1}',

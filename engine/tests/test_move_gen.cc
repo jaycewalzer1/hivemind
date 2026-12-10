@@ -996,6 +996,28 @@ TEST_F(EngineTest, MatedRootCanRankMovesOnItsPlayablePartnerBoard) {
               TerminalOutcome::NONE);
 }
 
+TEST_F(EngineTest, DownTimeMatingRootMustStillExpandMovesOnLivePartnerBoard) {
+    Board board;
+    board.set(
+        "4k3/8/8/8/8/8/5PPP/4r1K1[] w - - 0 1|"
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1");
+
+    // WHITE is mated on board A, while BLACK is on turn with legal moves on board B
+    // and down on time (cannot sit). adjudicate_game treats this as ONGOING because
+    // a capture on board B could hand WHITE a blocking drop; root classification
+    // with allowMatedTeamToMove=true must defer TerminalOutcome::WIN so rootNode expands.
+    ASSERT_TRUE(board.is_checkmate(Stockfish::WHITE, false));
+    ASSERT_FALSE(board.legal_moves(BOARD_B).empty());
+
+    EXPECT_EQ(classify_terminal_position(
+                  board, Stockfish::BLACK, Stockfish::BLACK, false, 0),
+              TerminalOutcome::WIN);
+    EXPECT_EQ(classify_terminal_position(
+                  board, Stockfish::BLACK, Stockfish::BLACK, false, 0,
+                  nullptr, false, true),
+              TerminalOutcome::NONE);
+}
+
 TEST_F(EngineTest, ClassifiesUnavoidableWaitingBoardMateAsLoss) {
     Board board;
     board.set(

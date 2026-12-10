@@ -702,9 +702,21 @@ class Loop:
         if spec is not None and spec.get("external"):
             return self.external_segment(name, games, seed, data, records, spec, generator)
         log = self.it / "search" / "logs" / f"{name}.log"
+        fail_file = self.it / "aborted" / f"{name}.engine_fails"
+        try:
+            prior_fails = int(fail_file.read_text().strip()) if fail_file.is_file() else 0
+        except ValueError:
+            prior_fails = 0
         progress = records / "checkpoint" / "progress"
         resuming = self.checkpoint_selfplay and progress.is_file()
-        if resuming:
+        run_seed = seed
+        if prior_fails >= 2:
+            resuming = False
+            run_seed = seed + 100_000 * (prior_fails - 1)
+            self.aside(data, records, log)
+            self.log(f"it{self.n} self-play {name}: {prior_fails} prior engine failures on seed {seed}; "
+                     f"resetting checkpoint and salting seed -> {run_seed}")
+        elif resuming:
             # The count it started with, whatever contributors sent since.
             games = checkpoint_games(progress)
         else:
@@ -723,7 +735,7 @@ class Loop:
                     filtered_think += [flag, value]
             think = filtered_think
         self.log(f"it{self.n} self-play {name}: {'resuming ' if resuming else ''}{games} games, "
-                 f"seed {seed}" + (f" ({self.owner})" if self.option("shared_selfplay") else "")
+                 f"seed {run_seed}" + (f" ({self.owner})" if self.option("shared_selfplay") else "")
                  + ("" if spec is None else f", {'league' if league else 'search balance arm'} {spec['theta']}"
                     + (f" {' '.join(cap)}" if cap else " (stock)"))
                  + (f", think {' '.join(think)}" if think else ""))
@@ -749,7 +761,7 @@ class Loop:
             if missing:
                 raise StageFailed(f"{name}: {self.args.selfplay_engine} lacks {', '.join(missing)}")
             extra += passthrough
-        command = selfplay.engine_command(self.args.selfplay_engine, self.generator_sp1, games, seed,
+        command = selfplay.engine_command(self.args.selfplay_engine, self.generator_sp1, games, run_seed,
                                           data, records, self.args.parallel_games, extra)
         if planned is not None:
             if spec is None and any(flag in command for flag in CAP_FLAGS):
@@ -761,6 +773,8 @@ class Loop:
         started = time.monotonic()
         with log.open("a" if resuming else "w") as stream, self.heartbeat():
             if subprocess.run(command, cwd=ENGINE_DIR, stdout=stream, stderr=subprocess.STDOUT).returncode:
+                fail_file.parent.mkdir(parents=True, exist_ok=True)
+                fail_file.write_text(f"{prior_fails + 1}\n")
                 raise StageFailed(f"self-play {name} failed (see {log})")
         wall = time.monotonic() - started
         lines = log.read_text(errors="replace").splitlines()
@@ -773,7 +787,9 @@ class Loop:
         positions = train.positions([data])
         if not positions:
             raise StageFailed(f"{name}: empty corpus")
-        marker = {"games": games, "seed": seed, "positions": positions, "generator": generator}
+        marker = {"games": games, "seed": run_seed, "positions": positions, "generator": generator}
+        if run_seed != seed:
+            marker["base_seed"] = seed
         if not self.option("wave2_options").is_stock:
             marker["wave2"] = self.option("wave2_options").as_dict()
         if passthrough:
@@ -822,7 +838,7 @@ class Loop:
         """Label a finished non-val segment right on the GPU that played it, parallelizing
         think_labels across all self-play workers. Non-fatal: think_labels() after self-play
         verifies and completes any remaining segments."""
-        if name == "val" or not self.option("think_on"):
+        if name == "val" or not self.option("think_on") or not self.option("shared_selfplay"):
             return
         command = hook("think").label_command(self.args, self.n, self.it, self.generator_sp1,
                                               self.args.selfplay_engine)

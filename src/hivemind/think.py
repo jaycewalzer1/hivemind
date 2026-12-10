@@ -310,7 +310,7 @@ def labels(args):
     if not model.is_file():
         raise SystemExit(f"no model at {model}")
     sha = reanalyse.sha256(model)
-    model_dir = (it / "search" / WORK_NAME / names[0] / "model"
+    model_dir = (it / "search" / WORK_NAME / "models" / names[0]
                  if args.segments and len(names) == 1
                  else it / "search" / WORK_NAME / "model")
     model_copy = reanalyse.private_model_copy(model, model_dir, sha)
